@@ -1,0 +1,17 @@
+[package]
+name = "rushcut-render"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rushcut-core = { path = "../rushcut-core" }
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+crossbeam-channel.workspace = true
+rayon.workspace = true
+tracing.workspace = true
+hound.workspace = true
+image.workspace = true

@@ -1,0 +1,7 @@
+/target
+Cargo.lock
+*.rushcut_mix.wav
+*.mp4
+*.wav
+.DS_Store
+Thumbs.db
