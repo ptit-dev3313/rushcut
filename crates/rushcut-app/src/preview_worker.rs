@@ -1,6 +1,6 @@
 use crossbeam_channel::{bounded, Receiver, Sender};
 use rushcut_core::{evaluate_zoom, CanvasStyle, CursorTrack, ZoomSegment};
-use rushcut_render::{compose_frame, decode_frame_rgba_at, RgbaFrame};
+use rushcut_render::{compose_frame, resize_rgba_nearest, Mp4VideoStream, RgbaFrame};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::thread;
@@ -22,8 +22,8 @@ pub struct PreviewResult {
     pub rgba: Vec<u8>,
 }
 
-/// Asynchronous 100% pure-Rust preview frame renderer so timeline scrubbing & playback
-/// never block the GUI.
+/// High-FPS asynchronous preview renderer with persistent MP4 stream caching
+/// and raw frame caching (instant re-compositing when tweaking zooms or canvas!).
 pub struct PreviewWorker {
     req_tx: Sender<PreviewRequest>,
     res_rx: Receiver<PreviewResult>,
@@ -36,25 +36,49 @@ impl PreviewWorker {
 
         thread::spawn(move || {
             let mut cursor_cache: HashMap<Uuid, CursorTrack> = HashMap::new();
+            let mut stream_cache: HashMap<Uuid, Mp4VideoStream> = HashMap::new();
+            let mut last_decoded: Option<(Uuid, i64, RgbaFrame)> = None;
+
             const PREVIEW_W: u32 = 854;
             const PREVIEW_H: u32 = 480;
 
             while let Ok(mut req) = req_rx.recv() {
-                // Drain queue to always render the latest playhead position!
+                // Always jump to the newest request so scrubbing never lags behind!
                 while let Ok(newer) = req_rx.try_recv() {
                     req = newer;
                 }
 
-                let Ok(raw_rgba) =
-                    decode_frame_rgba_at(&req.video_path, req.source_time_sec, PREVIEW_W, PREVIEW_H)
-                else {
-                    continue;
-                };
-
-                let src = RgbaFrame {
-                    width: PREVIEW_W,
-                    height: PREVIEW_H,
-                    data: raw_rgba,
+                // Quantize source time to ~30fps buckets for instant cache hits during inspector edits
+                let bucket = (req.source_time_sec * 30.0).round() as i64;
+                let src = match &last_decoded {
+                    Some((aid, b, frame)) if *aid == req.asset_id && *b == bucket => frame.clone(),
+                    _ => {
+                        if !stream_cache.contains_key(&req.asset_id) {
+                            if let Ok(s) = Mp4VideoStream::open(&req.video_path) {
+                                stream_cache.insert(req.asset_id, s);
+                            }
+                        }
+                        let Some(stream) = stream_cache.get_mut(&req.asset_id) else {
+                            continue;
+                        };
+                        let Some(decoded) = stream.frame_at_or_advance(req.source_time_sec) else {
+                            continue;
+                        };
+                        let resized = resize_rgba_nearest(
+                            &decoded.rgba,
+                            decoded.width,
+                            decoded.height,
+                            PREVIEW_W,
+                            PREVIEW_H,
+                        );
+                        let frame = RgbaFrame {
+                            width: PREVIEW_W,
+                            height: PREVIEW_H,
+                            data: resized,
+                        };
+                        last_decoded = Some((req.asset_id, bucket, frame.clone()));
+                        frame
+                    }
                 };
 
                 let cursor_state = req.cursor_path.as_ref().and_then(|cp| {

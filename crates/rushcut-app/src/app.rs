@@ -36,6 +36,63 @@ pub enum SelectedItem {
     Zoom(Uuid),
 }
 
+#[derive(Debug, Clone)]
+pub enum TimelineDrag {
+    ScrubPlayhead,
+    MoveVideo {
+        id: Uuid,
+        orig_start: f64,
+        grab_x: f32,
+    },
+    TrimVideoLeft {
+        id: Uuid,
+        orig_start: f64,
+        orig_in: f64,
+        orig_dur: f64,
+        grab_x: f32,
+    },
+    TrimVideoRight {
+        id: Uuid,
+        orig_dur: f64,
+        grab_x: f32,
+    },
+    MoveAudio {
+        id: Uuid,
+        orig_start: f64,
+        grab_x: f32,
+    },
+    TrimAudioLeft {
+        id: Uuid,
+        orig_start: f64,
+        orig_in: f64,
+        orig_dur: f64,
+        grab_x: f32,
+    },
+    TrimAudioRight {
+        id: Uuid,
+        orig_dur: f64,
+        grab_x: f32,
+    },
+    MoveZoom {
+        id: Uuid,
+        orig_start: f64,
+        orig_end: f64,
+        grab_x: f32,
+    },
+    TrimZoomLeft {
+        id: Uuid,
+        orig_start: f64,
+        orig_end: f64,
+        grab_x: f32,
+    },
+    TrimZoomRight {
+        id: Uuid,
+        orig_start: f64,
+        orig_end: f64,
+        grab_x: f32,
+    },
+}
+
 pub struct RushCutApp {
     pub tab: StudioTab,
     pub project: Project,
@@ -62,6 +119,8 @@ pub struct RushCutApp {
     pub is_playing: bool,
     pub last_tick: Instant,
     pub timeline_px_per_sec: f32,
+    pub snap_enabled: bool,
+    pub timeline_drag: Option<TimelineDrag>,
     pub selected: SelectedItem,
     pub preview_worker: PreviewWorker,
     pub editor_preview_tex: Option<TextureHandle>,
@@ -157,7 +216,9 @@ impl RushCutApp {
             playhead_sec: 0.0,
             is_playing: false,
             last_tick: Instant::now(),
-            timeline_px_per_sec: 64.0,
+            timeline_px_per_sec: 68.0,
+            snap_enabled: true,
+            timeline_drag: None,
             selected: SelectedItem::None,
             preview_worker,
             editor_preview_tex: None,
@@ -717,21 +778,51 @@ impl eframe::App for RushCutApp {
 
         // Top Navigation Bar
         egui::TopBottomPanel::top("top_studio_bar")
-            .exact_height(48.0)
+            .exact_height(50.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG_PANEL)
+                    .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                    .inner_margin(egui::Margin::symmetric(14, 6)),
+            )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.label(
-                        RichText::new("RUSHCUT")
+                        RichText::new("◆ RUSHCUT")
                             .strong()
-                            .size(18.0)
+                            .size(16.0)
                             .color(theme::ACCENT_INDIGO),
                     );
+                    ui.add_space(6.0);
                     ui.separator();
+                    ui.add_space(4.0);
 
-                    ui.selectable_value(&mut self.tab, StudioTab::Record, "● Record");
-                    ui.selectable_value(&mut self.tab, StudioTab::Edit, "✂ Edit Studio");
-                    ui.selectable_value(&mut self.tab, StudioTab::Export, "▶ Export & YouTube");
+                    for (tab_val, label) in [
+                        (StudioTab::Record, "● Record"),
+                        (StudioTab::Edit, "✂ Edit Studio"),
+                        (StudioTab::Export, "▶ Export & YouTube"),
+                    ] {
+                        let active = self.tab == tab_val;
+                        let btn = egui::Button::new(
+                            RichText::new(label)
+                                .strong()
+                                .color(if active { Color32::WHITE } else { theme::TEXT_SECONDARY }),
+                        )
+                        .fill(if active { theme::ACCENT_INDIGO } else { Color32::TRANSPARENT })
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            if active { theme::ACCENT_INDIGO } else { Color32::TRANSPARENT },
+                        ))
+                        .corner_radius(egui::CornerRadius::same(7));
+                        if ui.add(btn).clicked() {
+                            self.tab = tab_val;
+                            if tab_val == StudioTab::Edit {
+                                self.preview_dirty = true;
+                            }
+                        }
+                    }
 
+                    ui.add_space(6.0);
                     ui.separator();
                     if ui.button("Open").clicked() {
                         self.open_project_dialog();
@@ -741,15 +832,26 @@ impl eframe::App for RushCutApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new("100% Pure Rust Engine (OpenH264 + AAC)")
-                                .size(12.0)
-                                .color(theme::ACCENT_EMERALD),
-                        );
+                        egui::Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 24))
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(16, 185, 129, 80),
+                            ))
+                            .corner_radius(egui::CornerRadius::same(12))
+                            .inner_margin(egui::Margin::symmetric(10, 3))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("● 100% Pure Rust")
+                                        .size(11.5)
+                                        .color(theme::ACCENT_EMERALD),
+                                );
+                            });
 
+                        ui.add_space(6.0);
                         ui.label(
                             RichText::new(format!(
-                                "{} rushes | {:.1}s",
+                                "{} rushes  •  {:.1}s",
                                 self.project.timeline.video_clips.len(),
                                 self.project.timeline.total_duration_sec()
                             ))

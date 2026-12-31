@@ -9,11 +9,17 @@ use std::sync::atomic::Ordering;
 use std::thread;
 
 pub fn show(ctx: &egui::Context, app: &mut RushCutApp) {
-    egui::CentralPanel::default().show(ctx, |ui| {
-        ScrollArea::vertical().show(ui, |ui| {
-            ui.columns(2, |cols| {
-                // LEFT COLUMN: Local YouTube-Optimized MP4 Export
-                cols[0].group(|ui| {
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::new()
+                .fill(theme::BG_BASE)
+                .inner_margin(egui::Margin::same(20)),
+        )
+        .show(ctx, |ui| {
+            ScrollArea::vertical().show(ui, |ui| {
+                ui.columns(2, |cols| {
+                    // LEFT COLUMN: Local YouTube-Optimized MP4 Export
+                    theme::studio_card(&mut cols[0], |ui| {
                     ui.heading("1. Render YouTube-Ready MP4");
                     ui.label(
                         RichText::new(
@@ -95,7 +101,7 @@ pub fn show(ctx: &egui::Context, app: &mut RushCutApp) {
                 });
 
                 // RIGHT COLUMN: Direct YouTube Data API v3 Upload
-                cols[1].group(|ui| {
+                theme::studio_card(&mut cols[1], |ui| {
                     ui.heading("2. Upload Directly to YouTube");
                     ui.label(
                         RichText::new(

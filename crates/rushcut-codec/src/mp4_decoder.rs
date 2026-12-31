@@ -25,7 +25,6 @@ pub struct DecodedRgba {
 
 /// Probes MP4 or WAV/audio metadata 100% in pure Rust (zero ffprobe!).
 pub fn probe_media(path: &Path) -> Result<MediaProbeInfo> {
-    // 1. Try MP4 container first
     if let Ok(file) = File::open(path) {
         if let Ok(size) = file.metadata().map(|m| m.len()) {
             let reader = BufReader::new(file);
@@ -77,7 +76,6 @@ pub fn probe_media(path: &Path) -> Result<MediaProbeInfo> {
         }
     }
 
-    // 2. Try WAV via hound
     if let Ok(wav) = hound::WavReader::open(path) {
         let spec = wav.spec();
         let dur = wav.duration() as f64 / spec.sample_rate.max(1) as f64;
@@ -91,7 +89,6 @@ pub fn probe_media(path: &Path) -> Result<MediaProbeInfo> {
         });
     }
 
-    // 3. Fallback: decode audio duration via Symphonia
     if let Ok(pcm) = crate::audio_decoder::decode_audio_to_stereo_48k(path) {
         let dur = (pcm.len() / 2) as f64 / 48_000.0;
         if dur > 0.01 {
@@ -109,12 +106,15 @@ pub fn probe_media(path: &Path) -> Result<MediaProbeInfo> {
     Err(anyhow!("Unsupported or unreadable media file: {:?}", path))
 }
 
-/// Sequential pure-Rust MP4 H.264 video stream decoder using `mp4` + `openh264`.
+/// Fast pure-Rust MP4 H.264 video stream decoder with O(log N) keyframe seeking
+/// and zero-overhead forward frame stepping.
 pub struct Mp4VideoStream {
     reader: Mp4Reader<BufReader<File>>,
     track_id: u32,
     sample_count: u32,
     timescale: u32,
+    /// Pre-indexed `(sample_id, start_time, is_sync)` for instant seeking without re-reading disk.
+    sample_index: Vec<(u32, u64, bool)>,
     next_sample_id: u32,
     decoder: H264Decoder,
     sps_pps_annex_b: Vec<u8>,
@@ -126,7 +126,7 @@ impl Mp4VideoStream {
     pub fn open(path: &Path) -> Result<Self> {
         let file = File::open(path)?;
         let size = file.metadata()?.len();
-        let reader = Mp4Reader::read_header(BufReader::new(file), size)
+        let mut reader = Mp4Reader::read_header(BufReader::new(file), size)
             .map_err(|e| anyhow!("MP4 header read failed: {}", e))?;
 
         let (track_id, sample_count, timescale, sps_pps_annex_b) = {
@@ -153,10 +153,16 @@ impl Mp4VideoStream {
             )
         };
 
+        // Pre-index sample timestamps & sync flags once so subsequent seeks are instant!
+        let mut sample_index = Vec::with_capacity(sample_count as usize);
+        for sid in 1..=sample_count {
+            if let Ok(Some(s)) = reader.read_sample(track_id, sid) {
+                sample_index.push((sid, s.start_time, s.is_sync));
+            }
+        }
+
         let mut decoder = H264Decoder::new()
             .map_err(|e| anyhow!("Failed to initialize OpenH264 decoder: {}", e))?;
-
-        // Prime decoder with SPS/PPS from MP4 avcC box
         if !sps_pps_annex_b.is_empty() {
             let _ = decoder.decode(&sps_pps_annex_b);
         }
@@ -166,6 +172,7 @@ impl Mp4VideoStream {
             track_id,
             sample_count,
             timescale,
+            sample_index,
             next_sample_id: 1,
             decoder,
             sps_pps_annex_b,
@@ -177,43 +184,51 @@ impl Mp4VideoStream {
     /// Seeks cleanly to the nearest preceding keyframe before `target_sec` and decodes up to `target_sec`.
     pub fn decode_at(&mut self, target_sec: f64) -> Result<DecodedRgba> {
         let target_ts = (target_sec.max(0.0) * self.timescale as f64) as u64;
+        if self.sample_index.is_empty() {
+            return Err(anyhow!("MP4 video track has no samples"));
+        }
 
-        // Find sample index closest to target_ts and its preceding sync (keyframe) sample
-        let mut target_sample = 1u32;
-        let mut last_sync = 1u32;
+        // Binary search for target sample in O(log N)
+        let pos = self
+            .sample_index
+            .partition_point(|&(_, ts, _)| ts < target_ts)
+            .min(self.sample_index.len() - 1);
+        let target_sample = self.sample_index[pos].0;
 
-        for sid in 1..=self.sample_count {
-            if let Ok(Some(s)) = self.reader.read_sample(self.track_id, sid) {
-                if s.is_sync {
-                    last_sync = sid;
-                }
-                target_sample = sid;
-                if s.start_time >= target_ts {
-                    break;
-                }
+        // Walk backward to nearest sync keyframe
+        let mut sync_pos = pos;
+        while sync_pos > 0 && !self.sample_index[sync_pos].2 {
+            sync_pos -= 1;
+        }
+        let last_sync = self.sample_index[sync_pos].0;
+
+        // Fast path: if we are already past `last_sync` and before `target_sample`, just decode forward!
+        if self.next_sample_id > last_sync && self.next_sample_id <= target_sample + 1 {
+            for sid in self.next_sample_id..=target_sample {
+                self.decode_sample(sid)?;
             }
+            self.next_sample_id = target_sample + 1;
+        } else {
+            // Reset decoder & start from keyframe
+            self.decoder = H264Decoder::new()
+                .map_err(|e| anyhow!("Decoder reset failed: {}", e))?;
+            if !self.sps_pps_annex_b.is_empty() {
+                let _ = self.decoder.decode(&self.sps_pps_annex_b);
+            }
+            for sid in last_sync..=target_sample {
+                self.decode_sample(sid)?;
+            }
+            self.next_sample_id = target_sample + 1;
         }
-
-        // Reset decoder & start from keyframe
-        self.decoder = H264Decoder::new()
-            .map_err(|e| anyhow!("Decoder reset failed: {}", e))?;
-        if !self.sps_pps_annex_b.is_empty() {
-            let _ = self.decoder.decode(&self.sps_pps_annex_b);
-        }
-
-        for sid in last_sync..=target_sample {
-            self.decode_sample(sid)?;
-        }
-        self.next_sample_id = target_sample + 1;
 
         self.last_frame
             .clone()
             .ok_or_else(|| anyhow!("No video frame decoded at {:.2}s", target_sec))
     }
 
-    /// Fast sequential advance for export: decodes forward until `pts >= target_sec`.
+    /// Fast sequential advance for playback & export: decodes forward without seeking.
     pub fn frame_at_or_advance(&mut self, target_sec: f64) -> Option<DecodedRgba> {
-        if self.last_pts_sec > target_sec + 0.5 {
+        if self.last_pts_sec < 0.0 || target_sec < self.last_pts_sec - 0.02 || target_sec > self.last_pts_sec + 1.5 {
             return self.decode_at(target_sec).ok();
         }
         while self.next_sample_id <= self.sample_count && self.last_pts_sec < target_sec {
@@ -252,7 +267,7 @@ impl Mp4VideoStream {
     }
 }
 
-/// Convenience one-shot frame extractor scaled to `(target_w, target_h)` for timeline preview.
+/// Convenience one-shot frame extractor scaled to `(target_w, target_h)`.
 pub fn decode_frame_rgba_at(
     path: &Path,
     time_sec: f64,
@@ -273,8 +288,24 @@ pub fn decode_frame_rgba_at(
     ))
 }
 
-/// Converts 4-byte length-prefixed AVCC NAL units (standard inside MP4 `mdat`)
-/// into Annex-B `00 00 00 01` start-code format expected by OpenH264.
+/// Fast nearest-neighbor RGBA downscaler for real-time preview.
+pub fn resize_rgba_nearest(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    if sw == dw && sh == dh {
+        return src.to_vec();
+    }
+    let mut out = vec![0u8; (dw * dh * 4) as usize];
+    for y in 0..dh {
+        let sy = ((y as u64 * sh as u64) / dh.max(1) as u64).min(sh.saturating_sub(1) as u64) as u32;
+        for x in 0..dw {
+            let sx = ((x as u64 * sw as u64) / dw.max(1) as u64).min(sw.saturating_sub(1) as u64) as u32;
+            let si = ((sy * sw + sx) * 4) as usize;
+            let di = ((y * dw + x) * 4) as usize;
+            out[di..di + 4].copy_from_slice(&src[si..si + 4]);
+        }
+    }
+    out
+}
+
 fn avcc_to_annex_b(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len() + 16);
     let mut pos = 0usize;
@@ -283,7 +314,6 @@ fn avcc_to_annex_b(bytes: &[u8]) -> Vec<u8> {
             as usize;
         pos += 4;
         if len == 0 || pos + len > bytes.len() {
-            // Fallback: maybe input is already Annex-B
             if out.is_empty() {
                 return bytes.to_vec();
             }
@@ -298,18 +328,4 @@ fn avcc_to_annex_b(bytes: &[u8]) -> Vec<u8> {
     } else {
         out
     }
-}
-
-fn resize_rgba_nearest(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
-    let mut out = vec![0u8; (dw * dh * 4) as usize];
-    for y in 0..dh {
-        let sy = ((y as u64 * sh as u64) / dh.max(1) as u64).min(sh.saturating_sub(1) as u64) as u32;
-        for x in 0..dw {
-            let sx = ((x as u64 * sw as u64) / dw.max(1) as u64).min(sw.saturating_sub(1) as u64) as u32;
-            let si = ((sy * sw + sx) * 4) as usize;
-            let di = ((y * dw + x) * 4) as usize;
-            out[di..di + 4].copy_from_slice(&src[si..si + 4]);
-        }
-    }
-    out
 }

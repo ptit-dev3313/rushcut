@@ -4,7 +4,8 @@ pub mod mp4_encoder;
 
 pub use audio_decoder::decode_audio_to_stereo_48k;
 pub use mp4_decoder::{
-    decode_frame_rgba_at, probe_media, DecodedRgba, MediaProbeInfo, Mp4VideoStream,
+    decode_frame_rgba_at, probe_media, resize_rgba_nearest, DecodedRgba, MediaProbeInfo,
+    Mp4VideoStream,
 };
 pub use mp4_encoder::{Mp4EncoderConfig, Mp4VideoWriter};
 
