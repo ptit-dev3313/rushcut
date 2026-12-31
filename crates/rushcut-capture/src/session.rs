@@ -4,10 +4,9 @@ use crate::targets::CaptureTarget;
 use anyhow::{anyhow, Result};
 use chrono::Local;
 use crossbeam_channel::{bounded, Receiver};
+use rushcut_codec::{Mp4EncoderConfig, Mp4VideoWriter};
 use rushcut_core::CursorTrack;
-use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -22,8 +21,6 @@ pub struct CaptureConfig {
     pub record_mic: bool,
     pub mic_device: Option<String>,
     pub output_dir: PathBuf,
-    pub ffmpeg_path: PathBuf,
-    pub video_encoder: String,
 }
 
 #[derive(Debug, Clone)]
@@ -90,18 +87,23 @@ impl CaptureSession {
 
         let mut capturer = ScreenCapturer::new(config.target.clone())?;
         let (width, height) = capturer.dimensions();
+        let fps = config.fps.max(1);
 
-        // Start FFmpeg live encoding pipe
-        let mut ffmpeg_child = spawn_ffmpeg_recorder(
-            &config.ffmpeg_path,
-            width,
-            height,
-            config.fps,
-            &config.video_encoder,
+        // Pure-Rust H.264 + MP4 writer (zero external FFmpeg!)
+        let mut mp4_writer = Mp4VideoWriter::create(
             &video_path,
+            Mp4EncoderConfig {
+                width,
+                height,
+                fps,
+                video_bitrate_bps: 10_000_000,
+                audio_sample_rate: None,
+                audio_bitrate_bps: 0,
+                title: Some(rush_name.clone()),
+            },
         )?;
 
-        // Start audio streams right after FFmpeg is ready
+        // Start audio streams right after video writer is ready
         let sys_recorder = if let Some(ref p) = sys_audio_path {
             match AudioRecorder::start(
                 config.system_audio_device.as_deref(),
@@ -139,14 +141,8 @@ impl CaptureSession {
         let (preview_tx, preview_rx) = bounded::<PreviewImage>(2);
         let stop_clone = stop_flag.clone();
         let stats_clone = stats.clone();
-        let fps = config.fps.max(1);
 
         let video_handle = thread::spawn(move || -> Result<(CursorTrack, f64, u32, u32)> {
-            let mut stdin = ffmpeg_child
-                .stdin
-                .take()
-                .ok_or_else(|| anyhow!("Failed to open FFmpeg stdin"))?;
-
             let frame_interval = Duration::from_secs_f64(1.0 / fps as f64);
             let start = Instant::now();
             let mut next_tick = start;
@@ -164,7 +160,8 @@ impl CaptureSession {
                 cursor_track.samples.push(cursor_sample);
 
                 if let Ok(bgra) = capturer.capture_frame() {
-                    if stdin.write_all(bgra).is_err() {
+                    if let Err(e) = mp4_writer.write_bgra_frame(bgra) {
+                        tracing::error!("MP4 encode frame error: {}", e);
                         break;
                     }
                     frame_idx += 1;
@@ -189,11 +186,7 @@ impl CaptureSession {
             }
 
             let duration_sec = start.elapsed().as_secs_f64();
-            drop(stdin);
-            let status = ffmpeg_child.wait()?;
-            if !status.success() {
-                tracing::warn!("FFmpeg recorder exited with status: {}", status);
-            }
+            mp4_writer.finish()?;
 
             Ok((cursor_track, duration_sec, width, height))
         });
@@ -262,60 +255,6 @@ impl CaptureSession {
             fps: self.fps as f32,
         })
     }
-}
-
-fn spawn_ffmpeg_recorder(
-    ffmpeg_path: &PathBuf,
-    width: u32,
-    height: u32,
-    fps: u32,
-    encoder: &str,
-    output_path: &PathBuf,
-) -> Result<Child> {
-    let mut cmd = Command::new(ffmpeg_path);
-    cmd.args([
-        "-y",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "bgra",
-        "-s",
-        &format!("{}x{}", width, height),
-        "-r",
-        &fps.to_string(),
-        "-i",
-        "-",
-        "-c:v",
-        encoder,
-    ]);
-
-    if encoder == "libx264" {
-        cmd.args(["-preset", "ultrafast", "-crf", "18"]);
-    } else if encoder.contains("nvenc") {
-        cmd.args(["-preset", "p3", "-cq", "20"]);
-    } else {
-        cmd.args(["-b:v", "14M"]);
-    }
-
-    cmd.args([
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
-        output_path.to_str().ok_or_else(|| anyhow!("Invalid output path"))?,
-    ])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    Ok(cmd.spawn()?)
 }
 
 fn downscale_bgra_to_rgba(bgra: &[u8], src_w: u32, src_h: u32, max_w: u32) -> PreviewImage {

@@ -1,6 +1,6 @@
-use crate::ffmpeg::FfmpegToolchain;
 use anyhow::Result;
-use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
+use hound::{SampleFormat, WavSpec, WavWriter};
+use rushcut_codec::decode_audio_to_stereo_48k;
 use rushcut_core::{AudioTrackKind, Project};
 use std::collections::HashMap;
 use std::path::Path;
@@ -9,11 +9,9 @@ use uuid::Uuid;
 pub const MASTER_SAMPLE_RATE: u32 = 48_000;
 
 /// Mixes all timeline audio tracks (Video clip audio + System Audio + Mic + Voiceover + Music)
-/// into interleaved stereo f32 at 48 kHz, including automatic voiceover ducking and soft limiting.
-pub fn mix_timeline_to_pcm(
-    project: &Project,
-    ffmpeg: Option<&FfmpegToolchain>,
-) -> Result<Vec<f32>> {
+/// into interleaved stereo f32 at 48 kHz using 100% pure Rust decoders (hound + Symphonia),
+/// including automatic voiceover ducking and soft limiting.
+pub fn mix_timeline_to_pcm(project: &Project) -> Result<Vec<f32>> {
     let total_sec = project.timeline.total_duration_sec();
     if total_sec <= 0.01 {
         return Ok(Vec::new());
@@ -46,13 +44,13 @@ pub fn mix_timeline_to_pcm(
         let Some(asset) = project.asset(clip.asset_id) else {
             continue;
         };
-        let pcm = get_or_decode_audio(&mut cache, asset.id, &asset.path, ffmpeg);
+        let pcm = get_or_decode_audio(&mut cache, asset.id, &asset.path);
         if pcm.is_empty() {
             continue;
         }
         mix_segment(
             &mut master,
-            &pcm,
+            pcm,
             clip.timeline_start_sec,
             clip.source_in_sec,
             clip.duration_sec,
@@ -71,7 +69,7 @@ pub fn mix_timeline_to_pcm(
         let Some(asset) = project.asset(clip.asset_id) else {
             continue;
         };
-        let pcm = get_or_decode_audio(&mut cache, asset.id, &asset.path, ffmpeg);
+        let pcm = get_or_decode_audio(&mut cache, asset.id, &asset.path);
         if pcm.is_empty() {
             continue;
         }
@@ -81,7 +79,7 @@ pub fn mix_timeline_to_pcm(
         );
         mix_segment(
             &mut master,
-            &pcm,
+            pcm,
             clip.timeline_start_sec,
             clip.source_in_sec,
             clip.duration_sec,
@@ -126,79 +124,10 @@ fn get_or_decode_audio<'a>(
     cache: &'a mut HashMap<Uuid, Vec<f32>>,
     asset_id: Uuid,
     path: &Path,
-    ffmpeg: Option<&FfmpegToolchain>,
 ) -> &'a [f32] {
-    cache.entry(asset_id).or_insert_with(|| {
-        // Fast pure-Rust path for WAV files!
-        if path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("wav"))
-            .unwrap_or(false)
-        {
-            if let Ok(samples) = read_wav_as_stereo_48k(path) {
-                return samples;
-            }
-        }
-        // Fallback to FFmpeg for MP3/AAC/MP4/FLAC/OGG
-        if let Some(ff) = ffmpeg {
-            if let Ok(samples) = ff.decode_audio_stereo_f32(path, MASTER_SAMPLE_RATE) {
-                return samples;
-            }
-        }
-        Vec::new()
-    })
-}
-
-fn read_wav_as_stereo_48k(path: &Path) -> Result<Vec<f32>> {
-    let mut reader = WavReader::open(path)?;
-    let spec = reader.spec();
-    let raw: Vec<f32> = match spec.sample_format {
-        SampleFormat::Float => reader.samples::<f32>().filter_map(Result::ok).collect(),
-        SampleFormat::Int => {
-            let max_val = ((1i64 << (spec.bits_per_sample.saturating_sub(1))) as f32).max(1.0);
-            reader
-                .samples::<i32>()
-                .filter_map(Result::ok)
-                .map(|s| s as f32 / max_val)
-                .collect()
-        }
-    };
-
-    let ch = spec.channels.max(1) as usize;
-    let src_frames = raw.len() / ch;
-    let stereo: Vec<f32> = if ch == 2 {
-        raw
-    } else {
-        let mut out = Vec::with_capacity(src_frames * 2);
-        for f in 0..src_frames {
-            let v = raw[f * ch];
-            out.push(v);
-            out.push(v);
-        }
-        out
-    };
-
-    if spec.sample_rate == MASTER_SAMPLE_RATE || src_frames == 0 {
-        return Ok(stereo);
-    }
-
-    // Linear resample to 48kHz
-    let ratio = spec.sample_rate as f64 / MASTER_SAMPLE_RATE as f64;
-    let dst_frames = ((src_frames as f64) / ratio).ceil() as usize;
-    let mut resampled = Vec::with_capacity(dst_frames * 2);
-    for df in 0..dst_frames {
-        let pos = df as f64 * ratio;
-        let idx = (pos as usize).min(src_frames.saturating_sub(1));
-        let next = (idx + 1).min(src_frames.saturating_sub(1));
-        let frac = (pos - idx as f64) as f32;
-
-        let l = stereo[idx * 2] * (1.0 - frac) + stereo[next * 2] * frac;
-        let r = stereo[idx * 2 + 1] * (1.0 - frac) + stereo[next * 2 + 1] * frac;
-        resampled.push(l);
-        resampled.push(r);
-    }
-    Ok(resampled)
+    cache
+        .entry(asset_id)
+        .or_insert_with(|| decode_audio_to_stereo_48k(path).unwrap_or_default())
 }
 
 #[allow(clippy::too_many_arguments)]

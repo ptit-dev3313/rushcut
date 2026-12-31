@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 rushcut-core = { path = "../rushcut-core" }
+rushcut-codec = { path = "../rushcut-codec" }
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true

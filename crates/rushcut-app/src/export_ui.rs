@@ -2,7 +2,7 @@ use crate::app::{RushCutApp, UploadEvent};
 use crate::theme;
 use crossbeam_channel::unbounded;
 use egui::{Color32, ProgressBar, RichText, ScrollArea, Vec2};
-use rushcut_core::{ExportPreset, HardwareEncoder};
+use rushcut_core::ExportPreset;
 use rushcut_render::{export_project, ExportJob, ExportProgress};
 use rushcut_youtube::{upload_video_resumable, PrivacyStatus};
 use std::sync::atomic::Ordering;
@@ -30,21 +30,11 @@ pub fn show(ctx: &egui::Context, app: &mut RushCutApp) {
                     }
 
                     ui.add_space(8.0);
-                    ui.label(RichText::new("Encoder").strong());
-                    egui::ComboBox::from_id_salt("hw_enc_combo")
-                        .width(280.0)
-                        .selected_text(app.project.hardware_encoder.label())
-                        .show_ui(ui, |ui| {
-                            for enc in [
-                                HardwareEncoder::Auto,
-                                HardwareEncoder::Nvenc,
-                                HardwareEncoder::Amf,
-                                HardwareEncoder::QuickSync,
-                                HardwareEncoder::SoftwareX264,
-                            ] {
-                                ui.selectable_value(&mut app.project.hardware_encoder, enc, enc.label());
-                            }
-                        });
+                    ui.label(
+                        RichText::new("Codec: Embedded OpenH264 + Pure-Rust FDK AAC-LC + Fast-Start MP4 (zero external dependencies)")
+                            .size(11.5)
+                            .color(theme::ACCENT_EMERALD),
+                    );
 
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -255,14 +245,6 @@ pub fn show(ctx: &egui::Context, app: &mut RushCutApp) {
 }
 
 fn start_export(app: &mut RushCutApp) {
-    let Some(ff) = app.ffmpeg.clone() else {
-        app.set_status(
-            "FFmpeg is required for export. Run `winget install Gyan.FFmpeg` then click Refresh.",
-            theme::ACCENT_RECORD,
-        );
-        return;
-    };
-
     let (tx, rx) = unbounded::<ExportProgress>();
     app.export_cancel.store(false, Ordering::SeqCst);
     let cancel = app.export_cancel.clone();
@@ -283,7 +265,7 @@ fn start_export(app: &mut RushCutApp) {
     });
 
     thread::spawn(move || {
-        if let Err(e) = export_project(job, &ff, tx.clone(), cancel) {
+        if let Err(e) = export_project(job, tx.clone(), cancel) {
             let _ = tx.send(ExportProgress {
                 stage: "Export failed".into(),
                 progress: 0.0,

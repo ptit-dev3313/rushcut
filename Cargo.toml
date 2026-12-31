@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/rushcut-core",
+    "crates/rushcut-codec",
     "crates/rushcut-capture",
     "crates/rushcut-render",
     "crates/rushcut-youtube",

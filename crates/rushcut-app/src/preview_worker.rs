@@ -1,6 +1,6 @@
 use crossbeam_channel::{bounded, Receiver, Sender};
 use rushcut_core::{evaluate_zoom, CanvasStyle, CursorTrack, ZoomSegment};
-use rushcut_render::{compose_frame, FfmpegToolchain, RgbaFrame};
+use rushcut_render::{compose_frame, decode_frame_rgba_at, RgbaFrame};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::thread;
@@ -22,14 +22,15 @@ pub struct PreviewResult {
     pub rgba: Vec<u8>,
 }
 
-/// Asynchronous preview frame renderer so timeline scrubbing & playback never block the GUI.
+/// Asynchronous 100% pure-Rust preview frame renderer so timeline scrubbing & playback
+/// never block the GUI.
 pub struct PreviewWorker {
     req_tx: Sender<PreviewRequest>,
     res_rx: Receiver<PreviewResult>,
 }
 
 impl PreviewWorker {
-    pub fn spawn(ffmpeg: Option<FfmpegToolchain>) -> Self {
+    pub fn spawn() -> Self {
         let (req_tx, req_rx) = bounded::<PreviewRequest>(2);
         let (res_tx, res_rx) = bounded::<PreviewResult>(2);
 
@@ -44,12 +45,8 @@ impl PreviewWorker {
                     req = newer;
                 }
 
-                let Some(ref ff) = ffmpeg else {
-                    continue;
-                };
-
                 let Ok(raw_rgba) =
-                    ff.decode_frame_rgba(&req.video_path, req.source_time_sec, PREVIEW_W, PREVIEW_H)
+                    decode_frame_rgba_at(&req.video_path, req.source_time_sec, PREVIEW_W, PREVIEW_H)
                 else {
                     continue;
                 };

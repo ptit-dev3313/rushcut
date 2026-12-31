@@ -11,7 +11,7 @@ use rushcut_capture::{
 use rushcut_core::{
     generate_auto_zooms, AssetKind, AudioTrackKind, CursorTrack, MediaAsset, Project, ZoomSegment,
 };
-use rushcut_render::{mix_timeline_to_pcm, ExportProgress, FfmpegToolchain};
+use rushcut_render::{mix_timeline_to_pcm, probe_media, ExportProgress};
 use rushcut_youtube::{
     OAuthCredentials, UploadMetadata, UploadProgress, UploadedVideo, YouTubeAuth,
 };
@@ -41,7 +41,6 @@ pub struct RushCutApp {
     pub project: Project,
     pub project_path: Option<PathBuf>,
     pub rushes_dir: PathBuf,
-    pub ffmpeg: Option<FfmpegToolchain>,
     pub status_banner: Option<(String, Color32)>,
 
     // Recorder state
@@ -99,8 +98,7 @@ pub enum UploadEvent {
 
 impl RushCutApp {
     pub fn new() -> Self {
-        let ffmpeg = FfmpegToolchain::discover();
-        let preview_worker = PreviewWorker::spawn(ffmpeg.clone());
+        let preview_worker = PreviewWorker::spawn();
 
         let base_dir = directories::UserDirs::new()
             .and_then(|d| d.video_dir().map(|v| v.to_path_buf()))
@@ -136,21 +134,13 @@ impl RushCutApp {
             .and_then(|a| a.load_tokens())
             .is_some();
 
-        let status_banner = if ffmpeg.is_none() {
-            Some((
-                "FFmpeg not found in PATH. Install via `winget install Gyan.FFmpeg` then click Refresh FFmpeg to enable MP4 recording & export.".into(),
-                theme::ACCENT_AMBER,
-            ))
-        } else {
-            None
-        };
+        let status_banner = None;
 
         Self {
             tab: StudioTab::Record,
             project: Project::default(),
             project_path: None,
             rushes_dir: rushes_dir.clone(),
-            ffmpeg,
             status_banner,
             monitors,
             windows,
@@ -200,11 +190,7 @@ impl RushCutApp {
         if self.selected_target.is_none() {
             self.selected_target = self.monitors.first().cloned().map(CaptureTarget::Monitor);
         }
-        self.ffmpeg = FfmpegToolchain::discover();
-        self.preview_worker = PreviewWorker::spawn(self.ffmpeg.clone());
-        if self.ffmpeg.is_some() {
-            self.set_status("Devices & FFmpeg refreshed!", theme::ACCENT_EMERALD);
-        }
+        self.set_status("Monitors, windows & audio devices refreshed!", theme::ACCENT_EMERALD);
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>, color: Color32) {
@@ -212,19 +198,11 @@ impl RushCutApp {
     }
 
     pub fn start_recording(&mut self) {
-        let Some(ref ff) = self.ffmpeg else {
-            self.set_status(
-                "FFmpeg is required for MP4 recording. Run `winget install Gyan.FFmpeg` and click Refresh.",
-                theme::ACCENT_RECORD,
-            );
-            return;
-        };
         let Some(target) = self.selected_target.clone() else {
             self.set_status("Please select a monitor or app window to record.", theme::ACCENT_AMBER);
             return;
         };
 
-        let encoder = ff.select_encoder(self.project.hardware_encoder);
         let cfg = CaptureConfig {
             target,
             fps: self.capture_fps,
@@ -233,8 +211,6 @@ impl RushCutApp {
             record_mic: self.record_mic,
             mic_device: self.selected_mic.clone(),
             output_dir: self.rushes_dir.clone(),
-            ffmpeg_path: ff.ffmpeg.clone(),
-            video_encoder: encoder,
         };
 
         match CaptureSession::start(cfg) {
@@ -341,10 +317,7 @@ impl RushCutApp {
             .unwrap_or("Imported Video")
             .to_string();
 
-        let (dur, w, h, fps) = self
-            .ffmpeg
-            .as_ref()
-            .and_then(|ff| ff.probe(&path).ok())
+        let (dur, w, h, fps) = probe_media(&path)
             .map(|p| (p.duration_sec, p.width, p.height, p.fps))
             .unwrap_or((10.0, 1920, 1080, 30.0));
 
@@ -381,17 +354,8 @@ impl RushCutApp {
             .unwrap_or("Audio Overlay")
             .to_string();
 
-        let dur = self
-            .ffmpeg
-            .as_ref()
-            .and_then(|ff| ff.probe(&path).ok())
+        let dur = probe_media(&path)
             .map(|p| p.duration_sec)
-            .or_else(|| {
-                hound::WavReader::open(&path).ok().map(|r| {
-                    let s = r.spec();
-                    r.duration() as f64 / s.sample_rate.max(1) as f64
-                })
-            })
             .unwrap_or(5.0);
 
         let kind = match track {
@@ -536,7 +500,7 @@ impl RushCutApp {
         self.last_tick = Instant::now();
 
         if with_audio {
-            if let Ok(pcm) = mix_timeline_to_pcm(&self.project, self.ffmpeg.as_ref()) {
+            if let Ok(pcm) = mix_timeline_to_pcm(&self.project) {
                 if !pcm.is_empty() {
                     self.audio_player =
                         TimelineAudioPlayer::play_from(Arc::new(pcm), self.playhead_sec).ok();
@@ -777,22 +741,11 @@ impl eframe::App for RushCutApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if let Some(ref ff) = self.ffmpeg {
-                            let enc = ff.select_encoder(self.project.hardware_encoder);
-                            ui.label(
-                                RichText::new(format!("FFmpeg Ready ({})", enc))
-                                    .size(12.0)
-                                    .color(theme::ACCENT_EMERALD),
-                            );
-                        } else if ui
-                            .button(
-                                RichText::new("⚠ FFmpeg Missing — Refresh")
-                                    .color(theme::ACCENT_AMBER),
-                            )
-                            .clicked()
-                        {
-                            self.refresh_devices();
-                        }
+                        ui.label(
+                            RichText::new("100% Pure Rust Engine (OpenH264 + AAC)")
+                                .size(12.0)
+                                .color(theme::ACCENT_EMERALD),
+                        );
 
                         ui.label(
                             RichText::new(format!(
