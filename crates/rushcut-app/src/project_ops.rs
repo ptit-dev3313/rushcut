@@ -4,7 +4,7 @@ use crate::app::{count, RushCutApp, SelectedItem, StudioTab};
 use crate::history::History;
 use crate::options_ui::OptionsForm;
 use crate::theme;
-use rushcut_core::{project_dir, safe_file_name, CanvasStyle, Project, EXPORTS_DIR, MEDIA_DIR, PROJECT_EXT};
+use rushcut_core::{next_export, project_dir, safe_file_name, CanvasStyle, Project, EXPORTS_DIR, MEDIA_DIR, PROJECT_EXT};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -207,13 +207,15 @@ impl RushCutApp {
             self.export_progress = None;
             self.last_exported_file = None;
         }
-        self.export_output_path = project_dir(&path)
-            .join(EXPORTS_DIR)
-            .join(format!("{}.mp4", safe_file_name(&self.project.name)));
-        self.yt_meta.title = self.project.name.clone();
+        self.export_output_path = self.default_export(&path);
         self.settings.remember(&self.project.name, &path);
         self.project_path = Some(path);
         self.find_missing_media();
+    }
+
+    fn default_export(&self, project_file: &Path) -> PathBuf {
+        let dir = project_dir(project_file).join(EXPORTS_DIR);
+        next_export(&dir, &safe_file_name(&self.project.name))
     }
 
     fn reset_project_state(&mut self, project: Project) {
@@ -272,9 +274,7 @@ impl RushCutApp {
         let previous = self.project_path.replace(target.clone());
         if self.save_project() {
             self.settings.remember(&self.project.name, &target);
-            self.export_output_path = project_dir(&target)
-                .join(EXPORTS_DIR)
-                .join(format!("{}.mp4", safe_file_name(&self.project.name)));
+            self.export_output_path = self.default_export(&target);
             self.set_status(format!("Saved as {}", target.display()), theme::ACCENT_EMERALD);
         } else {
             self.project_path = previous;

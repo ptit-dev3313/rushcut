@@ -195,7 +195,7 @@ fn create_a_project_in_a_chosen_folder() {
     assert_eq!(ui.app().media_dir(), Some(file.with_file_name("Media")));
     assert_eq!(
         ui.app().export_output_path,
-        file.with_file_name("Exports").join("Product- demo.mp4")
+        file.with_file_name("Exports").join("Product- demo v1.mp4")
     );
     // The location is remembered for the next project.
     let settings = AppSettings::load(ui.dir.path().join("config/settings.json"));
@@ -568,14 +568,18 @@ fn export_writes_into_the_project() {
     t.audio_clips[0].duration_sec = 0.3;
     ui.app().project.export_preset = rushcut_core::ExportPreset::FastDraft720p30;
     ui.click("Export");
-    ui.click("Export video");
-    ui.wait("export", |a| a.export_rx.is_none());
-    ui.steps();
     let out = ui.app().export_output_path.clone();
-    assert_eq!(ui.app().last_exported_file.as_ref(), Some(&out));
+    let second = out.with_file_name("Out v2.mp4");
+    for (file, next) in [(&out, "Out v2.mp4"), (&second, "Out v3.mp4")] {
+        ui.click("Export video");
+        ui.wait("export", |a| a.export_rx.is_none());
+        ui.steps();
+        assert_eq!(ui.app().last_exported_file.as_ref(), Some(file));
+        assert_eq!(ui.app().export_output_path, out.with_file_name(next));
+    }
     assert!(rushcut_render::probe_media(&out).unwrap().has_video);
     let left_over = std::fs::read_dir(out.parent().unwrap()).unwrap().count();
-    assert_eq!(left_over, 1, "no .part file remains");
+    assert_eq!(left_over, 2, "no .part file remains");
     ui.screenshot("export");
 }
 

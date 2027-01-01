@@ -17,13 +17,11 @@ use rushcut_capture::{
     GlobalHotkey, MonitorInfo, WindowInfo,
 };
 use rushcut_core::{
-    evaluate_zoom, generate_auto_zooms, project_dir, AssetKind, AudioClip, AudioTrackKind, ClipSpan,
-    CursorTrack, MediaAsset, Project, VideoClip, ZoomSegment, ZoomViewport,
+    evaluate_zoom, generate_auto_zooms, project_dir, versioned_export, AssetKind, AudioClip,
+    AudioTrackKind, ClipSpan, CursorTrack, MediaAsset, Project, VideoClip, ZoomSegment,
+    ZoomViewport,
 };
 use rushcut_render::{mix_timeline_to_pcm, probe_media, ExportProgress, Mp4VideoStream};
-use rushcut_youtube::{
-    OAuthCredentials, UploadMetadata, UploadProgress, UploadedVideo, YouTubeAuth,
-};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -186,21 +184,6 @@ pub struct RushCutApp {
     pub export_cancel: Arc<AtomicBool>,
     pub export_progress: Option<ExportProgress>,
     pub last_exported_file: Option<PathBuf>,
-
-    // YouTube state
-    pub yt_auth: Option<YouTubeAuth>,
-    pub yt_creds: OAuthCredentials,
-    pub yt_connected: bool,
-    pub yt_meta: UploadMetadata,
-    pub yt_tags_input: String,
-    pub yt_upload_rx: Option<Receiver<Result<UploadEvent, String>>>,
-    pub yt_upload_progress: Option<UploadProgress>,
-    pub yt_uploaded_video: Option<UploadedVideo>,
-}
-
-pub enum UploadEvent {
-    Progress(UploadProgress),
-    Done(UploadedVideo),
 }
 
 impl RushCutApp {
@@ -221,16 +204,6 @@ impl RushCutApp {
             .find(|d| d.is_default)
             .or_else(|| loopback_devices.first())
             .map(|d| d.name.clone());
-
-        let yt_auth = YouTubeAuth::new().ok();
-        let yt_creds = yt_auth
-            .as_ref()
-            .and_then(|a| a.load_credentials())
-            .unwrap_or_default();
-        let yt_connected = yt_auth
-            .as_ref()
-            .and_then(|a| a.load_tokens())
-            .is_some();
 
         let project = Project::default();
         let (hotkey_tx, hotkey_rx) = crossbeam_channel::bounded(1);
@@ -293,14 +266,6 @@ impl RushCutApp {
             export_cancel: Arc::new(AtomicBool::new(false)),
             export_progress: None,
             last_exported_file: None,
-            yt_auth,
-            yt_creds,
-            yt_connected,
-            yt_meta: UploadMetadata::default(),
-            yt_tags_input: "tutorial, explainer, rust".into(),
-            yt_upload_rx: None,
-            yt_upload_progress: None,
-            yt_uploaded_video: None,
         };
         app.refresh_recent();
         if let Some(path) = open {
@@ -940,35 +905,10 @@ impl RushCutApp {
             }
             if finished {
                 self.export_rx = None;
+                // The next export gets the next number.
+                self.export_output_path = versioned_export(&self.export_output_path);
             }
             ctx.request_repaint_after(Duration::from_millis(100));
-        }
-
-        // 5. Poll YouTube upload progress
-        let mut yt_status: Option<(String, Color32)> = None;
-        if let Some(ref rx) = self.yt_upload_rx {
-            let mut finished = false;
-            while let Ok(ev) = rx.try_recv() {
-                match ev {
-                    Ok(UploadEvent::Progress(p)) => self.yt_upload_progress = Some(p),
-                    Ok(UploadEvent::Done(v)) => {
-                        self.yt_uploaded_video = Some(v);
-                        yt_status = Some(("Video published to YouTube!".into(), theme::ACCENT_EMERALD));
-                        finished = true;
-                    }
-                    Err(e) => {
-                        yt_status = Some((format!("YouTube upload failed: {}", e), theme::ACCENT_RECORD));
-                        finished = true;
-                    }
-                }
-            }
-            if finished {
-                self.yt_upload_rx = None;
-            }
-            ctx.request_repaint_after(Duration::from_millis(100));
-        }
-        if let Some((msg, col)) = yt_status {
-            self.set_status(msg, col);
         }
     }
 }

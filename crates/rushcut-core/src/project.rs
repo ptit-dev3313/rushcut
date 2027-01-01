@@ -69,7 +69,7 @@ impl Project {
             assets: Vec::new(),
             timeline: Timeline::default(),
             canvas: CanvasStyle::default(),
-            export_preset: ExportPreset::YouTube1080p60,
+            export_preset: ExportPreset::Hd1080p60,
             hardware_encoder: HardwareEncoder::Auto,
         }
     }
@@ -238,6 +238,42 @@ pub fn project_dir(project_file: &Path) -> PathBuf {
         .unwrap_or_default()
 }
 
+/// `<name> v1.mp4` in `dir`, or the number after the highest one there.
+pub fn next_export(dir: &Path, name: &str) -> PathBuf {
+    let taken = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let last = taken
+        .filter_map(|file| {
+            let file = PathBuf::from(file.file_name());
+            let is_mp4 = file.extension()?.eq_ignore_ascii_case("mp4");
+            let (base, number) = split_version(file.file_stem()?.to_str()?)?;
+            (is_mp4 && base.to_lowercase() == name.to_lowercase()).then_some(number)
+        })
+        .max()
+        .unwrap_or(0);
+    dir.join(format!("{name} v{}.mp4", last + 1))
+}
+
+/// The file to export to when `path` is asked for: numbered, and never an existing one.
+pub fn versioned_export(path: &Path) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let is_mp4 = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
+    let base = match split_version(&stem) {
+        Some(_) if is_mp4 && !path.exists() => return path.to_path_buf(),
+        Some((base, _)) => base,
+        None => &stem,
+    };
+    next_export(&project_dir(path), base)
+}
+
+/// Splits `Demo v12` into `Demo` and 12.
+fn split_version(stem: &str) -> Option<(&str, u32)> {
+    let (base, number) = stem.rsplit_once(" v")?;
+    let digits = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+    // Leaves room to count on.
+    let number = number.parse().ok().filter(|n| digits && *n < u32::MAX)?;
+    Some((base, number))
+}
+
 /// Turns a display name into a valid Windows file name. Empty if nothing usable remains.
 pub fn safe_file_name(name: &str) -> String {
     let cleaned: String = name
@@ -312,6 +348,31 @@ mod tests {
         assert!(Project::new("Demo").create_on_disk(tmp.path()).is_err());
         assert!(Project::new("  ").create_on_disk(tmp.path()).is_err());
         assert!(Project::new("x").create_on_disk(Path::new("relative")).is_err());
+    }
+
+    #[test]
+    fn exports_are_numbered_and_never_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let file = |name: &str| dir.join(name);
+        let make = |name: &str| std::fs::write(file(name), b"").unwrap();
+        assert_eq!(next_export(&dir.join("missing"), "Demo"), dir.join("missing/Demo v1.mp4"));
+        // Files without a number, of other projects or of other kinds don't count.
+        for name in ["Demo.mp4", "Demo 2 v7.mp4", "Demo v8.txt", "Demo v9.mp4.part", "Demo vX.mp4"] {
+            make(name);
+        }
+        assert_eq!(next_export(dir, "Demo"), file("Demo v1.mp4"));
+        make("Demo v1.mp4");
+        make("demo V3.mp4");
+        make("demo v10.mp4");
+        assert_eq!(next_export(dir, "Demo"), file("Demo v11.mp4"));
+        // A project can have a number in its own name.
+        assert_eq!(next_export(dir, "Demo v1"), file("Demo v1 v1.mp4"));
+
+        assert_eq!(versioned_export(&file("Demo v1.mp4")), file("Demo v11.mp4"), "exists");
+        assert_eq!(versioned_export(&file("Demo v20.mp4")), file("Demo v20.mp4"), "free");
+        assert_eq!(versioned_export(&file("Demo.mp4")), file("Demo v11.mp4"));
+        assert_eq!(versioned_export(&file("Other")), file("Other v1.mp4"));
     }
 
     #[test]

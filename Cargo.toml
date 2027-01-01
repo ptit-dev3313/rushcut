@@ -5,7 +5,6 @@ members = [
     "crates/rushcut-codec",
     "crates/rushcut-capture",
     "crates/rushcut-render",
-    "crates/rushcut-youtube",
     "crates/rushcut-app",
 ]
 

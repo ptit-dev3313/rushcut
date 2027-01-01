@@ -10,7 +10,6 @@ publish = false
 rushcut-core = { path = "../rushcut-core" }
 rushcut-capture = { path = "../rushcut-capture" }
 rushcut-render = { path = "../rushcut-render" }
-rushcut-youtube = { path = "../rushcut-youtube" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
