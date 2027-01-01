@@ -25,4 +25,14 @@ jobs:
             target
           key: test-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: test-${{ runner.os }}-
-      - run: cargo test --workspace --locked
+      - name: Test
+        shell: pwsh
+        run: |
+          cargo test --workspace --locked 2>&1 | Tee-Object test.log
+          if ($LASTEXITCODE) {
+              # Shows the reason on the run's page, without opening the log.
+              $lines = Select-String test.log -Pattern '^error|panicked|FAILED' -Context 12, 4 |
+                  Select-Object -First 4 | Out-String
+              Write-Host "::error::$($lines.Trim() -replace '%', '%25' -replace '\r?\n', '%0A')"
+              exit 1
+          }

@@ -5,7 +5,8 @@ pub mod session;
 pub mod targets;
 
 pub use audio::{
-    list_input_devices, list_loopback_devices, AudioDeviceInfo, AudioLevelMeter, AudioRecorder,
+    audio_host, list_input_devices, list_loopback_devices, AudioDeviceInfo, AudioLevelMeter,
+    AudioRecorder,
 };
 pub use hotkey::{GlobalHotkey, HotkeyCombo};
 pub use screen::{CapturedFrame, ScreenCapturer};

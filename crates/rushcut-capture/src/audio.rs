@@ -30,8 +30,24 @@ impl AudioLevelMeter {
     }
 }
 
+/// Use this instead of `cpal::default_host`. cpal keeps one global Windows audio object, which
+/// is gone once the thread that first used it ends, and the next use then crashes. This keeps
+/// COM, and so that object, loaded for as long as the process runs.
+pub fn audio_host() -> cpal::Host {
+    #[cfg(windows)]
+    {
+        static KEEP_COM: std::sync::Once = std::sync::Once::new();
+        KEEP_COM.call_once(|| {
+            if let Err(e) = unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() } {
+                tracing::warn!("Could not keep COM loaded: {e}");
+            }
+        });
+    }
+    cpal::default_host()
+}
+
 pub fn list_input_devices() -> Vec<AudioDeviceInfo> {
-    let host = cpal::default_host();
+    let host = audio_host();
     let default_name = host
         .default_input_device()
         .and_then(|d| d.name().ok())
@@ -55,7 +71,7 @@ pub fn list_input_devices() -> Vec<AudioDeviceInfo> {
 
 /// Lists Windows WASAPI output devices that can be captured via loopback (system audio).
 pub fn list_loopback_devices() -> Vec<AudioDeviceInfo> {
-    let host = cpal::default_host();
+    let host = audio_host();
     let default_name = host
         .default_output_device()
         .and_then(|d| d.name().ok())
@@ -94,7 +110,7 @@ impl AudioRecorder {
         output_path: &Path,
         meter: AudioLevelMeter,
     ) -> Result<Self> {
-        let host = cpal::default_host();
+        let host = audio_host();
 
         let device = if is_loopback {
             match device_name {

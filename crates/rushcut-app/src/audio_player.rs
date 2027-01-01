@@ -14,7 +14,7 @@ pub struct TimelineAudioPlayer {
 
 impl TimelineAudioPlayer {
     pub fn play_from(pcm_stereo_48k: Arc<Vec<f32>>, start_sec: f64) -> Result<Self> {
-        let host = cpal::default_host();
+        let host = rushcut_capture::audio_host();
         let device = host
             .default_output_device()
             .ok_or_else(|| anyhow!("No audio output device available"))?;
