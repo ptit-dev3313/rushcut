@@ -8,7 +8,7 @@ Download `RushCut-win-Setup.exe` from the [latest release](https://github.com/pt
 
 The installer is not signed, so Windows may show a "Windows protected your PC" screen: choose **More info**, then **Run anyway**.
 
-New versions are downloaded in the background and installed when RushCut closes. This can be turned off under Options, where **Check for updates** and **Restart to update** do it right away. Projects and settings are kept apart from the app and survive updates.
+New versions are downloaded in the background and installed when RushCut closes. This can be turned off under Options, where RushCut also says whether it is the latest version, and **Check for updates** and **Restart to update** do it right away. Projects and settings are kept apart from the app and survive updates.
 
 ## Projects
 

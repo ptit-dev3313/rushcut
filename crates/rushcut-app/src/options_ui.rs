@@ -80,8 +80,8 @@ pub fn show(ui: &mut egui::Ui, app: &mut RushCutApp, form: &mut OptionsForm) -> 
         .show(ui, |ui| {
             // Keeps the buttons clear of the scroll bar.
             ui.set_width(ui.available_width() - 14.0);
-            general(ui, app);
             updates(ui, app);
+            general(ui, app);
             for (title, actions) in GROUPS {
                 ui.add_space(14.0);
                 theme::section_label(ui, title);
@@ -133,51 +133,84 @@ fn general(ui: &mut egui::Ui, app: &mut RushCutApp) {
     });
 }
 
+/// Which version this is, whether it is the latest, and the one thing to do about it.
 fn updates(ui: &mut egui::Ui, app: &mut RushCutApp) {
-    ui.add_space(14.0);
-    theme::section_label(ui, "Updates");
-    ui.add_space(2.0);
-    if matches!(app.updater.state, UpdateState::Unavailable) {
-        ui.label(format!("RushCut {}", updater::VERSION));
-        theme::hint(ui, "Only the installed app updates itself.");
-        return;
-    }
-    let auto = ui
-        .checkbox(&mut app.settings.auto_update, "Update automatically")
-        .on_hover_text("Downloads new versions in the background and installs them on exit");
-    if auto.changed() {
-        app.settings.save();
-    }
-    ui.horizontal(|ui| {
-        ui.set_min_height(28.0);
-        ui.label(format!("RushCut {}", updater::VERSION));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let (note, color) = match &app.updater.state {
-                UpdateState::Ready(asset) => {
-                    let note = format!("{} is ready", asset.Version);
-                    if ui.button("Restart to update").clicked() {
-                        app.restart_to_update();
+    let (status, color) = match &app.updater.state {
+        UpdateState::Unavailable => (
+            "Only the installed app updates itself".to_owned(),
+            theme::TEXT_MUTED,
+        ),
+        UpdateState::Idle => ("Not checked yet".to_owned(), theme::TEXT_MUTED),
+        UpdateState::Working => ("Looking for updates…".to_owned(), theme::TEXT_SECONDARY),
+        UpdateState::UpToDate => {
+            let at = app.updater.checked_at.format("%H:%M");
+            (
+                format!("You have the latest version. Checked at {at}."),
+                theme::ACCENT_EMERALD,
+            )
+        }
+        UpdateState::Ready(asset) => (
+            format!("Version {} is ready to install", asset.Version),
+            theme::ACCENT_EMERALD,
+        ),
+        UpdateState::Failed => (
+            "Could not check. Is the internet connection working?".to_owned(),
+            theme::ACCENT_AMBER,
+        ),
+    };
+    egui::Frame::new()
+        .fill(theme::BG_CARD)
+        .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+        .corner_radius(8)
+        .inner_margin(12)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.set_min_height(38.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let size = Vec2::new(140.0, 32.0);
+                    match &app.updater.state {
+                        UpdateState::Unavailable => {}
+                        UpdateState::Ready(_) => {
+                            let button =
+                                theme::filled_button("Restart to update", theme::ACCENT_INDIGO);
+                            if ui.add(button.min_size(size)).clicked() {
+                                app.restart_to_update();
+                            }
+                        }
+                        state => {
+                            let idle = !matches!(state, UpdateState::Working);
+                            let button = egui::Button::new("Check for updates").min_size(size);
+                            if ui.add_enabled(idle, button).clicked() {
+                                app.updater.check(ui.ctx());
+                            }
+                            if !idle {
+                                ui.add(egui::Spinner::new().size(16.0));
+                            }
+                        }
                     }
-                    (note, theme::ACCENT_EMERALD)
-                }
-                state => {
-                    let note = match state {
-                        UpdateState::Working => ("Looking for updates…", theme::TEXT_MUTED),
-                        UpdateState::UpToDate => ("Up to date", theme::TEXT_MUTED),
-                        UpdateState::Failed => ("Could not update", theme::ACCENT_AMBER),
-                        _ => ("", theme::TEXT_MUTED),
-                    };
-                    let busy = matches!(state, UpdateState::Working);
-                    let check = egui::Button::new("Check for updates");
-                    if ui.add_enabled(!busy, check).clicked() {
-                        app.updater.check(ui.ctx());
-                    }
-                    (note.0.to_owned(), note.1)
-                }
-            };
-            ui.label(RichText::new(note).size(12.0).color(color));
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.label(
+                            RichText::new(format!("RushCut {}", updater::VERSION))
+                                .family(theme::semibold())
+                                .size(15.0),
+                        );
+                        let text = RichText::new(&status).size(12.5).color(color);
+                        ui.add(egui::Label::new(text).truncate());
+                    });
+                });
+            });
         });
-    });
+    if !matches!(app.updater.state, UpdateState::Unavailable) {
+        ui.add_space(4.0);
+        let auto = ui
+            .checkbox(&mut app.settings.auto_update, "Update automatically")
+            .on_hover_text("Downloads new versions in the background and installs them on exit");
+        if auto.changed() {
+            app.settings.save();
+        }
+    }
+    ui.add_space(14.0);
 }
 
 fn row(ui: &mut egui::Ui, app: &mut RushCutApp, form: &mut OptionsForm, action: Action) {

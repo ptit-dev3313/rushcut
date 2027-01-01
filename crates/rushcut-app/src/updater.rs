@@ -3,6 +3,7 @@
 //! Releases come from GitHub. A download is installed when RushCut closes, or right away with
 //! "Restart to update". Copies that were not installed (`cargo run`) never update.
 
+use chrono::{DateTime, Local};
 use crossbeam_channel::{Receiver, TryRecvError};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -31,6 +32,8 @@ pub struct Updater {
     pub state: UpdateState,
     result: Option<Receiver<UpdateState>>,
     last_check: Option<Instant>,
+    /// When the last check ended, to show.
+    pub checked_at: DateTime<Local>,
     /// Start again after the update, with this project.
     restart: Option<Option<PathBuf>>,
     instance: Instance,
@@ -44,6 +47,7 @@ impl Updater {
             state: UpdateState::Unavailable,
             result: None,
             last_check: None,
+            checked_at: Local::now(),
             restart: None,
             instance: Instance::default(),
         }
@@ -101,6 +105,7 @@ impl Updater {
                 Err(TryRecvError::Disconnected) => UpdateState::Failed,
             };
             self.result = None;
+            self.checked_at = Local::now();
             return self.ready_version().map(str::to_owned);
         }
         if automatic && self.manager.is_some() && self.ready_version().is_none() {

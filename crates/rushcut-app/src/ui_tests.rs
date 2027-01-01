@@ -359,15 +359,22 @@ fn a_downloaded_update_is_offered() {
     ui.app().updater.state = UpdateState::UpToDate;
     ui.app().dialog = Some(Dialog::Options(Default::default()));
     ui.steps();
-    ui.harness.get_by_label("Up to date");
+    ui.harness.get_by_label_contains("You have the latest version");
+    ui.harness.get_by_label("Check for updates");
     ui.screenshot("options_up_to_date");
+
+    for (state, name) in [(UpdateState::Working, "working"), (UpdateState::Failed, "failed")] {
+        ui.app().updater.state = state;
+        ui.steps();
+        ui.screenshot(&format!("options_update_{name}"));
+    }
 
     ui.app().updater.state = UpdateState::Ready(Box::new(velopack::VelopackAsset {
         Version: "9.9.9".into(),
         ..Default::default()
     }));
     ui.steps();
-    ui.harness.get_by_label("9.9.9 is ready");
+    ui.harness.get_by_label("Version 9.9.9 is ready to install");
     ui.screenshot("options_update_ready");
 
     ui.app().dialog = None;
