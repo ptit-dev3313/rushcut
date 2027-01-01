@@ -1,0 +1,22 @@
+# Known reports that don't apply to RushCut. Anything new fails the Audit workflow.
+[advisories]
+ignore = [
+    # zip, through velopack: about unpacking untrusted archives with `extract()`, encrypted or
+    # legacy archives. velopack uses none of these, and only opens packages from our releases
+    # whose checksum matches. Remove once velopack moves to zip 9.
+    "RUSTSEC-2026-0367",
+    "RUSTSEC-2026-0368",
+    "RUSTSEC-2026-0369",
+    "RUSTSEC-2026-0429",
+    "RUSTSEC-2026-0545",
+    "RUSTSEC-2026-0546",
+    "RUSTSEC-2026-0547",
+    "RUSTSEC-2026-0548",
+    # quick-xml, zbus and zvariant: only used on Linux, not part of the Windows app.
+    "RUSTSEC-2026-0194",
+    "RUSTSEC-2026-0195",
+    "RUSTSEC-2026-0724",
+    "RUSTSEC-2026-0740",
+    "RUSTSEC-2026-0741",
+    "RUSTSEC-2026-0752",
+]

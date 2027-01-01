@@ -1,6 +1,6 @@
-# RushCut — 100% Rust Screen Recorder, Cap-Style Video Studio & YouTube Uploader
+# RushCut — Screen Recorder, Cap-Style Video Studio & YouTube Uploader in Rust
 
-A super-optimized, self-contained native desktop application built **100% in Rust** (`egui` + `wgpu`, zero WebView, **zero external FFmpeg required**) for recording your screen or individual app windows, capturing computer audio + microphone, editing all your rushes with Cap-style smooth zooms and voiceovers, and exporting/uploading straight to YouTube.
+A super-optimized, self-contained native desktop application written in **Rust** (`egui` + `wgpu`, no WebView, **no FFmpeg to install**) for recording your screen or individual app windows, capturing computer audio + microphone, editing all your rushes with Cap-style smooth zooms and voiceovers, and exporting/uploading straight to YouTube.
 
 ## Install
 
@@ -34,8 +34,8 @@ Run the tests with `cargo test --workspace`. Set `RUSHCUT_SCREENSHOTS=<folder>` 
 ## Architecture (Scalable 6-Crate Cargo Workspace)
 
 - **`crates/rushcut-core`** — Pure Rust NLE domain model: projects, multi-track timeline (video rushes, system audio, mic, voiceover, music), razor cut & ripple delete, Cap-style smooth zoom engine (`ZoomSegment`, easing curves, click-based Auto-Zoom), canvas beautifier, YouTube presets.
-- **`crates/rushcut-codec`** — **100% embedded Rust media codec & container engine (zero FFmpeg!)**:
-  - **H.264 encode & decode**: `openh264` (statically compiled with `UsageType::ScreenContentRealTime`).
+- **`crates/rushcut-codec`** — **embedded media codec and container engine (no FFmpeg)**:
+  - **H.264 encode & decode**: Cisco's `openh264` (C++), built into the exe (`UsageType::ScreenContentRealTime` for exports). With the cryptography behind HTTPS (`ring`, `aws-lc`), it is the only part that isn't Rust.
   - **AAC-LC audio encoding**: `fdk-aac-rs` (pure Rust port of Fraunhofer FDK AAC).
   - **Fast-start MP4 muxing**: `muxide` (`moov` before `mdat` for instant YouTube & web playback).
   - **MP4 demuxing & universal audio decoding**: `mp4` + `symphonia` (WAV, MP3, AAC, M4A, MP4, FLAC, OGG).

@@ -14,7 +14,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pure_rust_mp4_h264_aac_roundtrip() {
+    fn mp4_h264_aac_roundtrip() {
         let tmp = std::env::temp_dir().join("rushcut_codec_roundtrip_test.mp4");
         let _ = std::fs::remove_file(&tmp);
 

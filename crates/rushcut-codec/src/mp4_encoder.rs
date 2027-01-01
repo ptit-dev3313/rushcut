@@ -34,7 +34,7 @@ struct I420 {
     v: Vec<u8>,
 }
 
-/// 100% Rust MP4 writer: OpenH264 (H.264) + fdk-aac-rs (AAC-LC) + Muxide (fast-start MP4).
+/// MP4 writer: OpenH264 (H.264, C++) + fdk-aac-rs (AAC-LC) + Muxide (fast-start MP4).
 /// Zero external FFmpeg binaries required!
 pub struct Mp4VideoWriter {
     width: u32,

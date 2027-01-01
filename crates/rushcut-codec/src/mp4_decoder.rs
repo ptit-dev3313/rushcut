@@ -106,7 +106,7 @@ pub fn probe_media(path: &Path) -> Result<MediaProbeInfo> {
     Err(anyhow!("Unsupported or unreadable media file: {:?}", path))
 }
 
-/// Fast pure-Rust MP4 H.264 video stream decoder with O(log N) keyframe seeking
+/// Fast MP4 H.264 video stream decoder with O(log N) keyframe seeking
 /// and zero-overhead forward frame stepping.
 pub struct Mp4VideoStream {
     reader: Mp4Reader<BufReader<File>>,

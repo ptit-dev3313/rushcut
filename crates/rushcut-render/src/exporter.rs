@@ -27,7 +27,7 @@ pub struct ExportProgress {
     pub output_path: Option<PathBuf>,
 }
 
-/// 100% Pure-Rust Export Pipeline:
+/// Export pipeline:
 /// Decodes rushes (`mp4` + `openh264`), composites Cap-style smooth zooms & canvas (`rayon`),
 /// mixes multi-track audio (`hound` + `symphonia`), encodes H.264 + AAC-LC (`openh264` + `fdk-aac-rs`),
 /// and muxes a fast-start YouTube-ready MP4 (`muxide`). Zero external FFmpeg required!
@@ -102,7 +102,7 @@ fn render_to(
         }
     }
 
-    // 3. Create 100% Rust MP4 writer (H.264 + AAC-LC + Fast-Start)
+    // 3. Create the MP4 writer (H.264 + AAC-LC + Fast-Start)
     let mut writer = Mp4VideoWriter::create(
         part,
         Mp4EncoderConfig {

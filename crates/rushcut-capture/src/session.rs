@@ -83,7 +83,7 @@ impl CaptureSession {
         let (width, height) = ScreenCapturer::new(target.clone())?.dimensions();
         let fps = config.fps.max(1);
 
-        // Pure-Rust H.264 + MP4 writer (zero external FFmpeg!)
+        // H.264 + MP4 writer, without FFmpeg
         let mut mp4_writer = Mp4VideoWriter::create(
             &video_path,
             Mp4EncoderConfig {
