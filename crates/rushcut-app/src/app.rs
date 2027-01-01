@@ -17,8 +17,8 @@ use rushcut_capture::{
     GlobalHotkey, MonitorInfo, WindowInfo,
 };
 use rushcut_core::{
-    generate_auto_zooms, project_dir, AssetKind, AudioClip, AudioTrackKind, CursorTrack, MediaAsset,
-    Project, VideoClip, ZoomSegment,
+    evaluate_zoom, generate_auto_zooms, project_dir, AssetKind, AudioClip, AudioTrackKind, ClipSpan,
+    CursorTrack, MediaAsset, Project, VideoClip, ZoomSegment, ZoomViewport,
 };
 use rushcut_render::{mix_timeline_to_pcm, probe_media, ExportProgress, Mp4VideoStream};
 use rushcut_youtube::{
@@ -69,38 +69,16 @@ pub enum SelectedItem {
 #[derive(Debug, Clone)]
 pub enum TimelineDrag {
     ScrubPlayhead,
-    MoveVideo {
+    /// Moves the dragged clip and everything selected with it.
+    MoveClips {
         id: Uuid,
-        orig_start: f64,
+        spans: Vec<ClipSpan>,
         grab_x: f32,
     },
-    TrimVideoLeft {
-        id: Uuid,
-        orig_start: f64,
-        orig_in: f64,
-        orig_dur: f64,
-        grab_x: f32,
-    },
-    TrimVideoRight {
-        id: Uuid,
-        orig_dur: f64,
-        grab_x: f32,
-    },
-    MoveAudio {
-        id: Uuid,
-        orig_start: f64,
-        grab_x: f32,
-    },
-    TrimAudioLeft {
-        id: Uuid,
-        orig_start: f64,
-        orig_in: f64,
-        orig_dur: f64,
-        grab_x: f32,
-    },
-    TrimAudioRight {
-        id: Uuid,
-        orig_dur: f64,
+    /// Trims the dragged clip and the clips of its group that share the edge.
+    TrimClips {
+        start: bool,
+        spans: Vec<ClipSpan>,
         grab_x: f32,
     },
     MoveZoom {
@@ -121,6 +99,15 @@ pub enum TimelineDrag {
         orig_end: f64,
         grab_x: f32,
     },
+}
+
+/// Dragging the zoom frame on the preview. Positions are in 0..=1 of the picture.
+#[derive(Debug, Clone, Copy)]
+pub enum ZoomDrag {
+    /// Moves the frame; holds the pointer's distance from its top left corner.
+    Move(f32, f32),
+    /// Draws the frame from this fixed corner to the pointer.
+    Stretch(f32, f32),
 }
 
 pub struct RushCutApp {
@@ -172,6 +159,11 @@ pub struct RushCutApp {
     pub snap_enabled: bool,
     pub timeline_drag: Option<TimelineDrag>,
     pub selected: SelectedItem,
+    /// Clips selected together, with Ctrl+click. Only counts while it holds `selected`.
+    pub multi_selection: Vec<Uuid>,
+    pub zoom_drag: Option<ZoomDrag>,
+    /// Shows the zoomed picture while a zoom is selected, instead of its frame.
+    pub zoom_result: bool,
     pub preview_worker: PreviewWorker,
     pub editor_preview_tex: Option<TextureHandle>,
     pub preview_error: Option<String>,
@@ -179,6 +171,7 @@ pub struct RushCutApp {
     pub waveforms: WaveformCache,
     pub mix_cache: Option<MixCache>,
     pub last_preview_requested_sec: f64,
+    last_preview_zoom: ZoomViewport,
     pub preview_dirty: bool,
     pub preview_has_source: bool,
     pub audio_player: Option<TimelineAudioPlayer>,
@@ -279,6 +272,9 @@ impl RushCutApp {
             snap_enabled: true,
             timeline_drag: None,
             selected: SelectedItem::None,
+            multi_selection: Vec::new(),
+            zoom_drag: None,
+            zoom_result: false,
             preview_worker: PreviewWorker::spawn(ctx.clone()),
             editor_preview_tex: None,
             preview_error: None,
@@ -286,6 +282,7 @@ impl RushCutApp {
             waveforms: WaveformCache::spawn(ctx.clone()),
             mix_cache: None,
             last_preview_requested_sec: -1.0,
+            last_preview_zoom: ZoomViewport::default(),
             preview_dirty: true,
             preview_has_source: false,
             audio_player: None,
@@ -422,6 +419,7 @@ impl RushCutApp {
                 .timeline
                 .append_video_clip(asset_id, name.clone(), dur);
 
+        let mut group = vec![clip_id];
         for (path, kind, track, suffix) in [
             (system, AssetKind::SystemAudio, AudioTrackKind::SystemAudio, "System"),
             (mic, AssetKind::MicrophoneAudio, AudioTrackKind::Microphone, "Mic"),
@@ -429,9 +427,14 @@ impl RushCutApp {
             let Some(path) = path else { continue };
             let name = format!("{name} ({suffix})");
             let id = self.project.add_asset(audio_asset(name.clone(), kind, path, dur));
-            self.project
+            let clip = self
+                .project
                 .timeline
                 .add_audio_clip(id, name, track, start, dur);
+            group.push(clip);
+        }
+        if group.len() > 1 {
+            self.project.timeline.group(&group);
         }
         self.selected = SelectedItem::VideoClip(clip_id);
         self.preview_dirty = true;
@@ -671,6 +674,11 @@ impl RushCutApp {
         let id = seg.id;
         self.project.timeline.zoom_segments.push(seg);
         self.selected = SelectedItem::Zoom(id);
+        self.zoom_result = false;
+        // Pause to choose the area, except while the user is talking over the video.
+        if self.voiceover_recorder.is_none() {
+            self.stop_playback();
+        }
         self.preview_dirty = true;
     }
 
@@ -716,15 +724,100 @@ impl RushCutApp {
     }
 
     pub fn delete_selected(&mut self) {
-        let t = &mut self.project.timeline;
         match self.selected {
-            SelectedItem::VideoClip(id) => t.delete_video_clip(id, true),
-            SelectedItem::AudioClip(id) => t.delete_audio_clip(id),
-            SelectedItem::Zoom(id) => t.delete_zoom(id),
+            SelectedItem::VideoClip(_) | SelectedItem::AudioClip(_) => {
+                let ids = self.selected_clips();
+                self.project.timeline.delete_clips(&ids);
+            }
+            SelectedItem::Zoom(id) => {
+                self.project.timeline.delete_zoom(id);
+            }
             SelectedItem::None => return,
-        };
+        }
         self.selected = SelectedItem::None;
         self.preview_dirty = true;
+    }
+
+    /// Every selected clip, including the ones grouped with them.
+    pub fn selected_clips(&self) -> Vec<Uuid> {
+        let (SelectedItem::VideoClip(id) | SelectedItem::AudioClip(id)) = self.selected else {
+            return Vec::new();
+        };
+        if self.multi_selection.contains(&id) {
+            self.project.timeline.with_groups(&self.multi_selection)
+        } else {
+            self.project.timeline.with_groups(&[id])
+        }
+    }
+
+    /// Ctrl+click: adds a clip and its group to the selection, or takes them out.
+    pub fn toggle_selected(&mut self, item: SelectedItem) {
+        let (SelectedItem::VideoClip(id) | SelectedItem::AudioClip(id)) = item else {
+            self.selected = item;
+            return;
+        };
+        let mut all = self.selected_clips();
+        let clicked = self.project.timeline.with_groups(&[id]);
+        if all.contains(&id) {
+            all.retain(|c| !clicked.contains(c));
+            let t = &self.project.timeline;
+            self.selected = match all.first() {
+                Some(id) if t.video_clips.iter().any(|c| c.id == *id) => SelectedItem::VideoClip(*id),
+                Some(id) => SelectedItem::AudioClip(*id),
+                None => SelectedItem::None,
+            };
+        } else {
+            all.extend(clicked);
+            self.selected = item;
+        }
+        self.multi_selection = all;
+    }
+
+    pub fn group_selected(&mut self) {
+        let ids = self.selected_clips();
+        if ids.len() > 1 && !self.project.timeline.is_one_group(&ids) {
+            self.project.timeline.group(&ids);
+            self.set_status(format!("Grouped {}", count(ids.len(), "clip")), theme::ACCENT_EMERALD);
+        }
+    }
+
+    pub fn ungroup_selected(&mut self) {
+        let ids = self.selected_clips();
+        if ids.len() > 1 {
+            self.project.timeline.ungroup(&ids);
+            // Only the clicked clip stays selected, so it can be moved on its own at once.
+            self.multi_selection.clear();
+        }
+    }
+
+    /// Whether the preview shows the whole picture with the frame of the selected zoom on it.
+    pub fn is_framing_zoom(&self) -> bool {
+        matches!(self.selected, SelectedItem::Zoom(_)) && !self.zoom_result && !self.is_playing
+    }
+
+    /// Selects a zoom and brings the playhead to it, so the picture it zooms on is shown.
+    pub fn open_zoom(&mut self, id: Uuid) {
+        self.selected = SelectedItem::Zoom(id);
+        self.zoom_result = false;
+        self.show_full_zoom(id);
+    }
+
+    /// Moves the playhead where the zoom is complete, unless it already is there.
+    pub fn show_full_zoom(&mut self, id: Uuid) {
+        let zooms = &self.project.timeline.zoom_segments;
+        let Some(z) = zooms.iter().find(|z| z.id == id) else { return };
+        if z.weight_at(self.playhead_sec) < 1.0 && !self.is_playing {
+            let half = z.duration_sec() * 0.5;
+            self.seek(z.start_sec + z.transition_in_sec.min(half));
+        }
+    }
+
+    fn preview_zoom(&self) -> ZoomViewport {
+        if self.is_framing_zoom() {
+            ZoomViewport::default()
+        } else {
+            evaluate_zoom(&self.project.timeline.zoom_segments, self.playhead_sec)
+        }
     }
 
     pub fn seek(&mut self, sec: f64) {
@@ -789,7 +882,9 @@ impl RushCutApp {
         // 3. Request editor preview frame when playhead or zoom/canvas changes
         if self.tab == StudioTab::Edit {
             let delta = (self.playhead_sec - self.last_preview_requested_sec).abs();
-            if self.preview_dirty || delta >= 0.04 {
+            let zoom = self.preview_zoom();
+            if self.preview_dirty || delta >= 0.04 || zoom != self.last_preview_zoom {
+                self.last_preview_zoom = zoom;
                 self.preview_dirty = false;
                 self.last_preview_requested_sec = self.playhead_sec;
                 let clip = self.project.timeline.video_at(self.playhead_sec);
@@ -802,8 +897,7 @@ impl RushCutApp {
                         video_path: asset.path.clone(),
                         cursor_path: asset.cursor_track_path.clone(),
                         source_time_sec,
-                        timeline_time_sec: self.playhead_sec,
-                        zoom_segments: self.project.timeline.zoom_segments.clone(),
+                        zoom,
                         canvas: self.project.canvas.clone(),
                         size: self.preview_size(),
                     });
@@ -1060,6 +1154,8 @@ impl RushCutApp {
             Action::PlayPause => self.toggle_playback(),
             Action::Split => self.split_at_playhead(),
             Action::Delete => self.delete_selected(),
+            Action::Group => self.group_selected(),
+            Action::Ungroup => self.ungroup_selected(),
             Action::AddZoom => self.add_zoom_at_playhead(),
             Action::AutoZoom => self.auto_generate_zooms(),
             Action::Voiceover => self.toggle_live_voiceover(),

@@ -6,7 +6,7 @@ use crate::settings::AppSettings;
 use crate::theme;
 use crate::updater::UpdateState;
 use crate::window_mode::{WindowMode, BAR_SIZE, PANEL_SIZE};
-use egui::{Key, Modifiers, Vec2};
+use egui::{Key, Modifiers, Pos2, Vec2};
 use egui_kittest::{kittest::Queryable, Harness};
 use rushcut_codec::{Mp4EncoderConfig, Mp4VideoWriter};
 use rushcut_core::{AudioTrackKind, CanvasStyle, Project};
@@ -64,6 +64,37 @@ impl Ui {
 
     fn key(&mut self, modifiers: Modifiers, key: Key) {
         self.harness.press_key_modifiers(modifiers, key);
+        self.steps();
+    }
+
+    fn press(&mut self, pos: Pos2, pressed: bool, modifiers: Modifiers) {
+        let events = &mut self.harness.input_mut().events;
+        events.push(egui::Event::PointerMoved(pos));
+        events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        });
+        self.harness.input_mut().modifiers = modifiers;
+        self.harness.step();
+        self.harness.input_mut().modifiers = Modifiers::NONE;
+    }
+
+    fn click_at(&mut self, pos: Pos2, modifiers: Modifiers) {
+        self.press(pos, true, modifiers);
+        self.press(pos, false, modifiers);
+        self.steps();
+    }
+
+    fn drag(&mut self, from: Pos2, to: Pos2) {
+        self.press(from, true, Modifiers::NONE);
+        for i in 1..=5 {
+            let pos = from + (to - from) * (i as f32 / 5.0);
+            self.harness.input_mut().events.push(egui::Event::PointerMoved(pos));
+            self.harness.step();
+        }
+        self.press(to, false, Modifiers::NONE);
         self.steps();
     }
 
@@ -228,6 +259,135 @@ fn edit_undo_autosave_and_reopen() {
     ui.click("Open Edit");
     assert_eq!(ui.app().project, expected);
     assert_eq!(ui.app().tab, StudioTab::Edit);
+}
+
+/// On the timeline of a [`BIG`] window, at the default scale.
+fn at(sec: f32, lane_y: f32) -> Pos2 {
+    Pos2::new(122.0 + sec * 68.0, lane_y)
+}
+const ZOOMS: f32 = 629.0;
+const VIDEO: f32 = 672.0;
+const MIC: f32 = 758.0;
+
+#[test]
+fn clips_move_with_their_sound_until_ungrouped() {
+    let mut ui = Ui::start(BIG);
+    let file = ui.create_project("Groups");
+    ui.import_clip();
+    ui.app().snap_enabled = false;
+    ui.click("Edit");
+    let starts = |ui: &mut Ui| {
+        let t = &ui.app().project.timeline;
+        let round = |s: f64| (s * 10.0).round() / 10.0;
+        (
+            round(t.video_clips[0].timeline_start_sec),
+            round(t.audio_clips[0].timeline_start_sec),
+        )
+    };
+
+    ui.drag(at(2.0, VIDEO), at(5.0, VIDEO));
+    assert_eq!(starts(&mut ui), (3.0, 3.0), "the sound follows the video");
+    ui.drag(at(5.0, MIC), at(3.0, MIC));
+    assert_eq!(starts(&mut ui), (1.0, 1.0), "the video follows the sound");
+    ui.key(Modifiers::COMMAND, Key::Z);
+    assert_eq!(starts(&mut ui), (3.0, 3.0), "one undo brings both back");
+
+    // Trimming the end: 7 s to 6 s.
+    ui.drag(at(6.97, VIDEO), at(5.97, VIDEO));
+    let t = &ui.app().project.timeline;
+    assert!((t.video_clips[0].duration_sec - 3.0).abs() < 0.02);
+    assert_eq!(t.video_clips[0].duration_sec, t.audio_clips[0].duration_sec);
+
+    // Shorter moves than the snap distance are not swallowed.
+    ui.app().snap_enabled = true;
+    ui.app().seek(0.0);
+    ui.drag(at(4.0, VIDEO), at(4.0, VIDEO) + Vec2::new(8.0, 0.0));
+    let start = ui.app().project.timeline.video_clips[0].timeline_start_sec;
+    assert!((start - 3.0 - 8.0 / 68.0).abs() < 0.01, "{start}");
+    ui.app().snap_enabled = false;
+    ui.key(Modifiers::COMMAND, Key::Z);
+
+    ui.click("Ungroup");
+    ui.drag(at(4.0, MIC), at(3.0, MIC));
+    assert_eq!(starts(&mut ui), (3.0, 2.0), "ungrouped clips move alone");
+    ui.screenshot("ungrouped");
+    ui.wait("autosave", |a| !a.is_dirty());
+    assert_eq!(Project::load(&file).unwrap(), ui.app().project, "stays ungrouped");
+
+    // Back together as they are now, with Ctrl+click and the shortcut.
+    ui.click_at(at(5.0, VIDEO), Modifiers::COMMAND);
+    assert_eq!(ui.app().selected_clips().len(), 2);
+    ui.screenshot("two_selected");
+    ui.key(Modifiers::COMMAND, Key::G);
+    ui.drag(at(4.0, VIDEO), at(5.0, VIDEO));
+    assert_eq!(starts(&mut ui), (4.0, 3.0));
+    ui.screenshot("grouped");
+
+    // Ctrl+click takes the whole group out again.
+    ui.click_at(at(5.0, VIDEO), Modifiers::COMMAND);
+    assert_eq!(ui.app().selected, SelectedItem::None);
+    ui.click_at(at(5.0, VIDEO), Modifiers::NONE);
+    ui.key(Modifiers::COMMAND | Modifiers::SHIFT, Key::G);
+    assert_eq!(ui.app().selected_clips().len(), 1);
+    ui.key(Modifiers::COMMAND, Key::Z);
+    ui.key(Modifiers::NONE, Key::Delete);
+    let t = &ui.app().project.timeline;
+    assert!(t.video_clips.is_empty() && t.audio_clips.is_empty());
+}
+
+#[test]
+fn the_zoom_area_is_chosen_on_the_preview() {
+    let mut ui = Ui::start(BIG);
+    ui.create_project("Zoom");
+    ui.import_clip();
+    ui.click("Edit");
+    ui.app().seek(1.0);
+    ui.click("Zoom in");
+    ui.wait("preview frame", |a| a.editor_preview_tex.is_some());
+    assert!(ui.app().is_framing_zoom());
+    // Where the picture is on the preview.
+    let picture = |x: f32, y: f32| Pos2::new(236.8 + x * 666.6, 78.3 + y * 375.0);
+    let check = |ui: &mut Ui, want: (f32, f32, f32)| {
+        let got = ui.app().project.timeline.zoom_segments[0].area();
+        for (g, w) in [(got.0, want.0), (got.1, want.1), (got.2, want.2)] {
+            assert!((g - w).abs() < 0.01, "{got:?} is not {want:?}");
+        }
+    };
+    let size = 1.0 / 1.85;
+    let edge = (1.0 - size) / 2.0;
+    check(&mut ui, (edge, edge, size));
+
+    // Moving it, and not past the border.
+    ui.drag(picture(0.5, 0.5), picture(0.6, 0.4));
+    check(&mut ui, (edge + 0.1, edge - 0.1, size));
+    ui.drag(picture(0.5, 0.5), picture(0.0, 0.0));
+    check(&mut ui, (0.0, 0.0, size));
+    // Its bottom right corner.
+    ui.drag(picture(size, size), picture(0.4, 0.4));
+    check(&mut ui, (0.0, 0.0, 0.4));
+    // A new one, drawn beside it.
+    ui.drag(picture(0.5, 0.45), picture(0.9, 0.85));
+    check(&mut ui, (0.5, 0.45, 0.4));
+    ui.screenshot("zoom_area");
+    // A click brings it there.
+    ui.click_at(picture(0.3, 0.3), Modifiers::NONE);
+    check(&mut ui, (0.1, 0.1, 0.4));
+
+    ui.click("See result");
+    assert!(!ui.app().is_framing_zoom());
+    let z = ui.app().project.timeline.zoom_segments[0].clone();
+    assert_eq!(z.weight_at(ui.app().playhead_sec), 1.0);
+    std::thread::sleep(Duration::from_millis(300));
+    ui.steps();
+    ui.screenshot("zoom_result");
+
+    // Selecting it later comes back to its picture and its frame.
+    ui.app().selected = SelectedItem::None;
+    ui.app().seek(0.0);
+    ui.click_at(at(2.0, ZOOMS), Modifiers::NONE);
+    assert_eq!(ui.app().selected, SelectedItem::Zoom(z.id));
+    assert!(ui.app().is_framing_zoom());
+    assert_eq!(z.weight_at(ui.app().playhead_sec), 1.0);
 }
 
 #[test]

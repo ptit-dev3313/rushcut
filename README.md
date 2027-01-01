@@ -73,8 +73,10 @@ These are the defaults; change them under Options.
 
 - `Space` — Play / Pause (with live mixed audio)
 - `S` — Razor-split video & audio at playhead
-- `Z` — Add a smooth zoom at the playhead (click on the video preview while it is selected to aim it)
-- `Delete` or `Backspace` — Ripple-delete the selected clip or zoom
+- `Z` — Add a smooth zoom at the playhead (while it is selected, drag the frame on the preview to choose what it shows; drag a corner to zoom more or less)
+- `Delete` or `Backspace` — Ripple-delete the selected clip (with its group) or zoom
+- `Ctrl+click` — Select several clips (fixed)
+- `Ctrl+G`, `Ctrl+Shift+G` — Group, ungroup. A recording and its sound start out grouped
 - `Ctrl+Z`, `Ctrl+Shift+Z` or `Ctrl+Y` — Undo, redo
 - `Left`, `Right`, `Home`, `End` — Move the playhead
 - `Ctrl+scroll` — Scale the timeline (fixed)

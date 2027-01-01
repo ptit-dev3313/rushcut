@@ -1,5 +1,5 @@
 use crossbeam_channel::{unbounded, Receiver, Sender};
-use rushcut_core::{evaluate_zoom, CanvasStyle, CursorTrack, ZoomSegment};
+use rushcut_core::{CanvasStyle, CursorTrack, ZoomViewport};
 use rushcut_render::{compose_frame, resize_rgba_nearest, Mp4VideoStream, RgbaFrame};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -14,8 +14,7 @@ pub struct PreviewRequest {
     pub video_path: PathBuf,
     pub cursor_path: Option<PathBuf>,
     pub source_time_sec: f64,
-    pub timeline_time_sec: f64,
-    pub zoom_segments: Vec<ZoomSegment>,
+    pub zoom: ZoomViewport,
     pub canvas: CanvasStyle,
     /// Output size, in the aspect ratio of the export preset.
     pub size: (u32, u32),
@@ -106,9 +105,8 @@ impl Caches {
                 .or_insert_with(|| CursorTrack::load(cp).unwrap_or_default())
                 .sample_at(req.source_time_sec)
         });
-        let zoom = evaluate_zoom(&req.zoom_segments, req.timeline_time_sec);
         let (w, h) = req.size;
-        Ok(compose_frame(src, w, h, zoom, &req.canvas, cursor))
+        Ok(compose_frame(src, w, h, req.zoom, &req.canvas, cursor))
     }
 
     fn decode(&mut self, req: &PreviewRequest) -> PreviewResult {

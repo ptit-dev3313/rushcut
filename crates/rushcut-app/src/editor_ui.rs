@@ -1,4 +1,4 @@
-use crate::app::{RushCutApp, SelectedItem, SidePanelTab, TimelineDrag};
+use crate::app::{RushCutApp, SelectedItem, SidePanelTab, TimelineDrag, ZoomDrag};
 use crate::shortcuts::Action;
 use crate::theme;
 use crate::waveform::PEAKS_PER_SEC;
@@ -7,7 +7,7 @@ use egui::{
     Vec2,
 };
 use rushcut_core::{
-    evaluate_zoom, AssetKind, AudioTrackKind, BackgroundStyle, ZoomEasing,
+    evaluate_zoom, AssetKind, AudioTrackKind, BackgroundStyle, ClipSpan, ZoomEasing, ZoomSegment, MAX_ZOOM, MIN_ZOOM,
 };
 use rushcut_render::video_rect;
 
@@ -16,8 +16,10 @@ const SNAP_PX: f32 = 9.0;
 const LABEL_W: f32 = 112.0;
 const MIN_PPS: f32 = 4.0;
 const MAX_PPS: f32 = 240.0;
-/// Shortest clip a trim can leave.
-const MIN_CLIP_SEC: f64 = 0.15;
+/// How close two clip edges must be to get trimmed together.
+const SAME_EDGE_SEC: f64 = 0.05;
+/// Reach of the corners of the zoom frame.
+const CORNER_GRAB_PX: f32 = 16.0;
 
 pub fn show(ctx: &egui::Context, app: &mut RushCutApp) {
     egui::SidePanel::right("editor_inspector")
@@ -88,7 +90,7 @@ fn show_preview_viewport(ui: &mut egui::Ui, app: &mut RushCutApp) {
         let top_pad = ((preview_avail_h - h) * 0.5).max(2.0);
         ui.add_space(top_pad);
 
-        let (rect, response) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click_and_drag());
         let painter = ui.painter_at(rect);
 
         // Subtle outer studio frame
@@ -135,81 +137,161 @@ fn show_preview_viewport(ui: &mut egui::Ui, app: &mut RushCutApp) {
             egui::StrokeKind::Inside,
         );
 
-        // Click or drag on the preview to aim the selected zoom. Positions are mapped through
-        // the canvas padding and the current zoom, so the marker sits on the actual pixel.
-        let viewport = evaluate_zoom(&app.project.timeline.zoom_segments, app.playhead_sec);
-        let (src_w, src_h) = app
-            .project
-            .timeline
-            .video_at(app.playhead_sec)
-            .and_then(|(c, _)| app.project.asset(c.asset_id))
-            .map_or((1920, 1080), |a| (a.width, a.height));
-        let (vx, vy, vw, vh) = video_rect(canvas_w, canvas_h, src_w, src_h, &app.project.canvas);
-        let to_screen = rect.width() / canvas_w as f32;
-        let video = Rect::from_min_size(
-            rect.min + Vec2::new(vx, vy) * to_screen,
-            Vec2::new(vw, vh) * to_screen,
-        );
-        let (cx, cy, cw, ch) = viewport.crop_rect(src_w, src_h);
-        let crop = Rect::from_min_size(
-            Pos2::new(cx / src_w as f32, cy / src_h as f32),
-            Vec2::new(cw / src_w as f32, ch / src_h as f32),
-        );
-        if let SelectedItem::Zoom(zoom_id) = app.selected {
-            if let Some(seg) = app
-                .project
-                .timeline
-                .zoom_segments
-                .iter_mut()
-                .find(|z| z.id == zoom_id)
-            {
-                if response.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
-                }
-                if let Some(pos) = response
-                    .interact_pointer_pos()
-                    .filter(|_| response.clicked())
-                {
-                    let u = (pos - video.min) / video.size();
-                    seg.target_x = (crop.min.x + u.x * crop.width()).clamp(0.0, 1.0);
-                    seg.target_y = (crop.min.y + u.y * crop.height()).clamp(0.0, 1.0);
-                    app.preview_dirty = true;
-                }
-                let target = Vec2::new(seg.target_x, seg.target_y);
-                let marker =
-                    video.min + (target - crop.min.to_vec2()) / crop.size() * video.size();
-                painter.circle_filled(
-                    marker,
-                    18.0,
-                    Color32::from_rgba_unmultiplied(139, 92, 246, 38),
-                );
-                painter.circle_stroke(marker, 15.0, Stroke::new(2.0_f32, theme::ACCENT_PURPLE));
-                painter.circle_filled(marker, 3.0, Color32::WHITE);
+        if app.is_framing_zoom() && app.editor_preview_tex.is_some() {
+            zoom_frame(ui, app, rect, &response);
+        } else {
+            app.zoom_drag = None;
+            let zoom = evaluate_zoom(&app.project.timeline.zoom_segments, app.playhead_sec);
+            if zoom.scale > 1.01 {
+                let text = format!("Zoom {:.2}×", zoom.scale);
+                badge(&painter, rect.min + Vec2::splat(12.0), &text);
             }
-        }
-
-        // Live zoom badge
-        if viewport.scale > 1.01 {
-            let badge_rect =
-                Rect::from_min_size(rect.min + Vec2::new(12.0, 12.0), Vec2::new(88.0, 24.0));
-            painter.rect_filled(
-                badge_rect,
-                CornerRadius::same(12),
-                Color32::from_rgba_unmultiplied(139, 92, 246, 225),
-            );
-            painter.text(
-                badge_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                format!("Zoom {:.2}×", viewport.scale),
-                egui::FontId::monospace(11.5),
-                Color32::WHITE,
-            );
         }
 
         ui.add_space(10.0);
 
         transport(ui, app);
     });
+}
+
+/// The frame on the preview that says what the selected zoom shows: drag it to move it, drag a
+/// corner to zoom more or less, or draw a new one beside it.
+fn zoom_frame(ui: &egui::Ui, app: &mut RushCutApp, canvas: Rect, response: &egui::Response) {
+    let (canvas_w, canvas_h) = app.preview_size();
+    let SelectedItem::Zoom(id) = app.selected else { return };
+    let timeline = &mut app.project.timeline;
+    let Some((src_w, src_h)) = timeline
+        .video_at(app.playhead_sec)
+        .and_then(|(c, _)| app.project.assets.iter().find(|a| a.id == c.asset_id))
+        .map(|a| (a.width, a.height))
+    else {
+        return;
+    };
+    let Some(zoom) = timeline.zoom_segments.iter_mut().find(|z| z.id == id) else {
+        return;
+    };
+    let (x, y, w, h) = video_rect(canvas_w, canvas_h, src_w, src_h, &app.project.canvas);
+    let to_screen = canvas.width() / canvas_w as f32;
+    let video = Rect::from_min_size(
+        canvas.min + Vec2::new(x, y) * to_screen,
+        Vec2::new(w, h) * to_screen,
+    );
+    let frame_of = |z: &ZoomSegment| {
+        let (x, y, size) = z.area();
+        Rect::from_min_size(
+            video.min + Vec2::new(x, y) * video.size(),
+            video.size() * size,
+        )
+    };
+    let in_video = |p: Pos2| {
+        let v = (p - video.min) / video.size();
+        (v.x.clamp(0.0, 1.0), v.y.clamp(0.0, 1.0))
+    };
+    let corners = |r: Rect| [r.left_top(), r.right_bottom(), r.right_top(), r.left_bottom()];
+    // The corner under the pointer, as an index into `corners`; `i ^ 1` is the opposite one.
+    let corner_at = |r: Rect, p: Pos2| {
+        corners(r)
+            .iter()
+            .position(|c| (*c - p).abs().max_elem() <= CORNER_GRAB_PX)
+    };
+
+    let frame = frame_of(zoom);
+    if response.drag_started() {
+        // Where the button went down: the pointer has already moved a little.
+        app.zoom_drag = ui.input(|i| i.pointer.press_origin()).map(|p| {
+            let (x, y) = in_video(p);
+            if let Some(i) = corner_at(frame, p) {
+                let (x, y) = in_video(corners(frame)[i ^ 1]);
+                ZoomDrag::Stretch(x, y)
+            } else if frame.contains(p) {
+                let (left, top, _) = zoom.area();
+                ZoomDrag::Move(x - left, y - top)
+            } else {
+                ZoomDrag::Stretch(x, y)
+            }
+        });
+    }
+    if let Some(p) = response.interact_pointer_pos() {
+        let (x, y) = in_video(p);
+        let (_, _, size) = zoom.area();
+        match app.zoom_drag {
+            Some(ZoomDrag::Move(dx, dy)) => zoom.set_area(x - dx, y - dy, size),
+            Some(ZoomDrag::Stretch(ax, ay)) => zoom.stretch_area((ax, ay), (x, y)),
+            None if response.clicked() => {
+                zoom.set_area(x - size * 0.5, y - size * 0.5, size);
+            }
+            None => {}
+        }
+    }
+    let frame = frame_of(zoom);
+
+    if let Some(p) = response.hover_pos().or(response.interact_pointer_pos()) {
+        ui.ctx().set_cursor_icon(match (app.zoom_drag, corner_at(frame, p)) {
+            (Some(ZoomDrag::Move(..)), _) => CursorIcon::Grabbing,
+            (_, Some(0 | 1)) => CursorIcon::ResizeNwSe,
+            (_, Some(_)) => CursorIcon::ResizeNeSw,
+            (None, None) if frame.contains(p) => CursorIcon::Grab,
+            _ => CursorIcon::Crosshair,
+        });
+    }
+    if response.drag_stopped() {
+        app.zoom_drag = None;
+    }
+
+    // Darken what the zoom leaves out.
+    let painter = ui.painter_at(canvas);
+    let shade = Color32::from_black_alpha(130);
+    for r in [
+        Rect::from_min_max(canvas.min, Pos2::new(canvas.max.x, frame.min.y)),
+        Rect::from_min_max(Pos2::new(canvas.min.x, frame.max.y), canvas.max),
+        Rect::from_min_max(
+            Pos2::new(canvas.min.x, frame.min.y),
+            Pos2::new(frame.min.x, frame.max.y),
+        ),
+        Rect::from_min_max(
+            Pos2::new(frame.max.x, frame.min.y),
+            Pos2::new(canvas.max.x, frame.max.y),
+        ),
+    ] {
+        painter.rect_filled(r, CornerRadius::ZERO, shade);
+    }
+    painter.rect_stroke(
+        frame,
+        CornerRadius::same(2),
+        Stroke::new(2.0_f32, theme::ACCENT_PURPLE),
+        egui::StrokeKind::Middle,
+    );
+    for c in corners(frame) {
+        let handle = Rect::from_center_size(c, Vec2::splat(11.0));
+        painter.rect_filled(handle, CornerRadius::same(3), Color32::WHITE);
+        painter.rect_stroke(
+            handle,
+            CornerRadius::same(3),
+            Stroke::new(1.5_f32, theme::ACCENT_PURPLE),
+            egui::StrokeKind::Inside,
+        );
+    }
+    badge(
+        &painter,
+        frame.min + Vec2::splat(12.0),
+        &format!("Zoom {:.2}×", zoom.scale),
+    );
+}
+
+fn badge(painter: &egui::Painter, pos: Pos2, text: &str) {
+    let rect = Rect::from_min_size(pos, Vec2::new(88.0, 24.0));
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(12),
+        Color32::from_rgba_unmultiplied(139, 92, 246, 225),
+    );
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        egui::FontId::monospace(11.5),
+        Color32::WHITE,
+    );
 }
 
 fn transport(ui: &mut egui::Ui, app: &mut RushCutApp) {
@@ -281,6 +363,23 @@ fn timeline_toolbar(ui: &mut egui::Ui, app: &mut RushCutApp) {
             .clicked()
         {
             app.delete_selected();
+        }
+        let clips = app.selected_clips();
+        if app.project.timeline.is_one_group(&clips) {
+            if ui
+                .button("Ungroup")
+                .on_hover_text(app.settings.shortcuts.hint("Move, trim or delete these clips one by one", Action::Ungroup))
+                .clicked()
+            {
+                app.ungroup_selected();
+            }
+        } else if ui
+            .add_enabled(clips.len() > 1, egui::Button::new("Group"))
+            .on_hover_text(app.settings.shortcuts.hint("Keep the selected clips together", Action::Group))
+            .on_disabled_hover_text("Ctrl+click several clips to select them, then group them")
+            .clicked()
+        {
+            app.group_selected();
         }
         ui.separator();
         if ui
@@ -435,9 +534,6 @@ fn show_timeline(ui: &mut egui::Ui, app: &mut RushCutApp) {
             cur_y += *h + lane_gap;
         }
 
-        // Collect all snap points (0s, playhead, clip boundaries)
-        let snap_targets = collect_snap_points(app);
-
         // --- INTERACTION: Hover cursor & Drag Start ---
         let hover_pos = ui.input(|i| i.pointer.hover_pos());
         let press_pos = response.interact_pointer_pos();
@@ -454,10 +550,7 @@ fn show_timeline(ui: &mut egui::Ui, app: &mut RushCutApp) {
                     let icon = match hit {
                         TimelineHit::ZoomLeft(_)
                         | TimelineHit::ZoomRight(_)
-                        | TimelineHit::VideoLeft(_)
-                        | TimelineHit::VideoRight(_)
-                        | TimelineHit::AudioLeft(_)
-                        | TimelineHit::AudioRight(_) => CursorIcon::ResizeHorizontal,
+                        | TimelineHit::ClipEdge(..) => CursorIcon::ResizeHorizontal,
                         _ => CursorIcon::Grab,
                     };
                     ui.ctx().set_cursor_icon(icon);
@@ -466,8 +559,13 @@ fn show_timeline(ui: &mut egui::Ui, app: &mut RushCutApp) {
         }
 
         // Begin drag or click-select
-        if (drag_started || clicked) && press_pos.is_some() {
-            let p = press_pos.unwrap();
+        // A drag is only noticed once the pointer has moved; what counts is where it was pressed.
+        let grab_pos = if drag_started {
+            ui.input(|i| i.pointer.press_origin()).or(press_pos)
+        } else {
+            press_pos.filter(|_| clicked)
+        };
+        if let Some(p) = grab_pos {
             if p.x >= lanes_left {
                 if p.y <= origin_y + ruler_h {
                     // Ruler scrub
@@ -483,95 +581,43 @@ fn show_timeline(ui: &mut egui::Ui, app: &mut RushCutApp) {
                 } else if let Some(hit) = hit_test_timeline(app, p, origin_x, pps, &lane_ys) {
                     app.side_tab = SidePanelTab::Inspector;
                     match hit {
-                        TimelineHit::VideoBody(id) => {
-                            app.selected = SelectedItem::VideoClip(id);
-                            if drag_started {
-                                if let Some(c) =
-                                    app.project.timeline.video_clips.iter().find(|c| c.id == id)
-                                {
-                                    app.timeline_drag = Some(TimelineDrag::MoveVideo {
-                                        id,
-                                        orig_start: c.timeline_start_sec,
-                                        grab_x: p.x,
-                                    });
+                        TimelineHit::ClipBody(item, id) => {
+                            if clicked {
+                                if ui.input(|i| i.modifiers.command) {
+                                    app.toggle_selected(item);
+                                } else {
+                                    app.multi_selection.clear();
+                                    app.selected = item;
                                 }
+                            } else {
+                                // Dragging one of several selected clips moves them all.
+                                if !app.selected_clips().contains(&id) {
+                                    app.multi_selection.clear();
+                                }
+                                app.selected = item;
+                                let spans = app.project.clip_spans(&app.selected_clips());
+                                app.timeline_drag = Some(TimelineDrag::MoveClips {
+                                    id,
+                                    spans,
+                                    grab_x: p.x,
+                                });
                             }
                         }
-                        TimelineHit::VideoLeft(id) => {
-                            app.selected = SelectedItem::VideoClip(id);
+                        TimelineHit::ClipEdge(item, id, start) => {
+                            app.multi_selection.clear();
+                            app.selected = item;
                             if drag_started {
-                                if let Some(c) =
-                                    app.project.timeline.video_clips.iter().find(|c| c.id == id)
-                                {
-                                    app.timeline_drag = Some(TimelineDrag::TrimVideoLeft {
-                                        id,
-                                        orig_start: c.timeline_start_sec,
-                                        orig_in: c.source_in_sec,
-                                        orig_dur: c.duration_sec,
-                                        grab_x: p.x,
-                                    });
-                                }
-                            }
-                        }
-                        TimelineHit::VideoRight(id) => {
-                            app.selected = SelectedItem::VideoClip(id);
-                            if drag_started {
-                                if let Some(c) =
-                                    app.project.timeline.video_clips.iter().find(|c| c.id == id)
-                                {
-                                    app.timeline_drag = Some(TimelineDrag::TrimVideoRight {
-                                        id,
-                                        orig_dur: c.duration_sec,
-                                        grab_x: p.x,
-                                    });
-                                }
-                            }
-                        }
-                        TimelineHit::AudioBody(id) => {
-                            app.selected = SelectedItem::AudioClip(id);
-                            if drag_started {
-                                if let Some(c) =
-                                    app.project.timeline.audio_clips.iter().find(|c| c.id == id)
-                                {
-                                    app.timeline_drag = Some(TimelineDrag::MoveAudio {
-                                        id,
-                                        orig_start: c.timeline_start_sec,
-                                        grab_x: p.x,
-                                    });
-                                }
-                            }
-                        }
-                        TimelineHit::AudioLeft(id) => {
-                            app.selected = SelectedItem::AudioClip(id);
-                            if drag_started {
-                                if let Some(c) =
-                                    app.project.timeline.audio_clips.iter().find(|c| c.id == id)
-                                {
-                                    app.timeline_drag = Some(TimelineDrag::TrimAudioLeft {
-                                        id,
-                                        orig_start: c.timeline_start_sec,
-                                        orig_in: c.source_in_sec,
-                                        orig_dur: c.duration_sec,
-                                        grab_x: p.x,
-                                    });
-                                }
-                            }
-                        }
-                        TimelineHit::AudioRight(id) => {
-                            app.selected = SelectedItem::AudioClip(id);
-                            if drag_started {
-                                if let Some(c) =
-                                    app.project.timeline.audio_clips.iter().find(|c| c.id == id)
-                                {
-                                    app.timeline_drag = Some(TimelineDrag::TrimAudioRight {
-                                        id,
-                                        orig_dur: c.duration_sec,
-                                        grab_x: p.x,
-                                    });
-                                }
+                                app.timeline_drag = Some(TimelineDrag::TrimClips {
+                                    start,
+                                    spans: spans_sharing_edge(app, id, start),
+                                    grab_x: p.x,
+                                });
                             }
                         }
                         TimelineHit::ZoomBody(id) => {
+                            if clicked {
+                                app.open_zoom(id);
+                            }
                             app.selected = SelectedItem::Zoom(id);
                             if drag_started {
                                 if let Some(z) =
@@ -649,122 +695,39 @@ fn show_timeline(ui: &mut egui::Ui, app: &mut RushCutApp) {
                         app.playhead_sec = new_t.min(total_dur);
                         app.preview_dirty = true;
                     }
-                    TimelineDrag::MoveVideo {
-                        id,
-                        orig_start,
-                        grab_x,
-                    } => {
+                    TimelineDrag::MoveClips { id, spans, grab_x } => {
                         let dt = ((p.x - grab_x) / pps) as f64;
-                        let raw_start = (orig_start + dt).max(0.0);
-                        let (snapped, guide) = snap_value(raw_start, &snap_targets, snap_thresh);
+                        let start = spans.iter().find(|s| s.id == id).map_or(0.0, |s| s.start);
+                        // Clips that move along are no reference points.
+                        let moving: Vec<_> = spans.iter().map(|s| s.id).collect();
+                        let targets = collect_snap_points(app, &moving);
+                        let (snapped, guide) =
+                            snap_value((start + dt).max(0.0), &targets, snap_thresh);
                         if let Some(g) = guide {
                             active_snap_x = Some(origin_x + g as f32 * pps);
                         }
-                        if let Some(c) =
-                            app.project.timeline.video_clips.iter_mut().find(|c| c.id == id)
-                        {
-                            c.timeline_start_sec = snapped;
-                            app.preview_dirty = true;
-                        }
-                    }
-                    TimelineDrag::TrimVideoLeft {
-                        id,
-                        orig_start,
-                        orig_in,
-                        orig_dur,
-                        grab_x,
-                    } => {
-                        let dt = ((p.x - grab_x) / pps) as f64;
-                        if let Some(c) =
-                            app.project.timeline.video_clips.iter_mut().find(|c| c.id == id)
-                        {
-                            let speed = c.speed.max(0.1) as f64;
-                            let dt = dt
-                                .min(orig_dur - MIN_CLIP_SEC)
-                                .max(-orig_in / speed)
-                                .max(-orig_start);
-                            c.timeline_start_sec = orig_start + dt;
-                            c.source_in_sec = (orig_in + dt * speed).max(0.0);
-                            c.duration_sec = orig_dur - dt;
-                            app.preview_dirty = true;
-                        }
-                    }
-                    TimelineDrag::TrimVideoRight {
-                        id,
-                        orig_dur,
-                        grab_x,
-                    } => {
-                        let dt = ((p.x - grab_x) / pps) as f64;
-                        let clips = &app.project.timeline.video_clips;
-                        let longest = clips
-                            .iter()
-                            .find(|c| c.id == id)
-                            .map_or(f64::MAX, |c| app.project.max_video_duration(c));
-                        if let Some(c) =
-                            app.project.timeline.video_clips.iter_mut().find(|c| c.id == id)
-                        {
-                            c.duration_sec = (orig_dur + dt).min(longest).max(MIN_CLIP_SEC);
-                            app.preview_dirty = true;
-                        }
-                    }
-                    TimelineDrag::MoveAudio {
-                        id,
-                        orig_start,
-                        grab_x,
-                    } => {
-                        let dt = ((p.x - grab_x) / pps) as f64;
-                        let raw_start = (orig_start + dt).max(0.0);
-                        let (snapped, guide) = snap_value(raw_start, &snap_targets, snap_thresh);
-                        if let Some(g) = guide {
-                            active_snap_x = Some(origin_x + g as f32 * pps);
-                        }
-                        // Also allow moving vertically between audio lanes!
-                        let new_track = audio_lane_at_y(p.y, &lane_ys);
-                        if let Some(c) =
-                            app.project.timeline.audio_clips.iter_mut().find(|c| c.id == id)
-                        {
-                            c.timeline_start_sec = snapped;
-                            if let Some(tr) = new_track {
-                                c.track = tr;
+                        app.project.timeline.move_clips(&spans, snapped - start);
+                        app.preview_dirty = true;
+                        // A sound can also be dragged to another audio lane.
+                        if let Some(track) = audio_lane_at_y(p.y, &lane_ys) {
+                            let clips = &mut app.project.timeline.audio_clips;
+                            if let Some(c) = clips.iter_mut().find(|c| c.id == id) {
+                                c.track = track;
                             }
                         }
                     }
-                    TimelineDrag::TrimAudioLeft {
-                        id,
-                        orig_start,
-                        orig_in,
-                        orig_dur,
+                    TimelineDrag::TrimClips {
+                        start,
+                        spans,
                         grab_x,
                     } => {
                         let dt = ((p.x - grab_x) / pps) as f64;
-                        let dt = dt
-                            .min(orig_dur - MIN_CLIP_SEC)
-                            .max(-orig_in)
-                            .max(-orig_start);
-                        if let Some(c) =
-                            app.project.timeline.audio_clips.iter_mut().find(|c| c.id == id)
-                        {
-                            c.timeline_start_sec = orig_start + dt;
-                            c.source_in_sec = (orig_in + dt).max(0.0);
-                            c.duration_sec = orig_dur - dt;
+                        if start {
+                            app.project.timeline.trim_starts(&spans, dt);
+                        } else {
+                            app.project.timeline.trim_ends(&spans, dt);
                         }
-                    }
-                    TimelineDrag::TrimAudioRight {
-                        id,
-                        orig_dur,
-                        grab_x,
-                    } => {
-                        let dt = ((p.x - grab_x) / pps) as f64;
-                        let clips = &app.project.timeline.audio_clips;
-                        let longest = clips
-                            .iter()
-                            .find(|c| c.id == id)
-                            .map_or(f64::MAX, |c| app.project.max_audio_duration(c));
-                        if let Some(c) =
-                            app.project.timeline.audio_clips.iter_mut().find(|c| c.id == id)
-                        {
-                            c.duration_sec = (orig_dur + dt).min(longest).max(MIN_CLIP_SEC);
-                        }
+                        app.preview_dirty = true;
                     }
                     TimelineDrag::MoveZoom {
                         id,
@@ -775,7 +738,7 @@ fn show_timeline(ui: &mut egui::Ui, app: &mut RushCutApp) {
                         let dt = ((p.x - grab_x) / pps) as f64;
                         let dur = (orig_end - orig_start).max(0.4);
                         let raw_start = (orig_start + dt).max(0.0);
-                        let (snapped, guide) = snap_value(raw_start, &snap_targets, snap_thresh);
+                        let (snapped, guide) = snap_value(raw_start, &collect_snap_points(app, &[]), snap_thresh);
                         if let Some(g) = guide {
                             active_snap_x = Some(origin_x + g as f32 * pps);
                         }
@@ -841,13 +804,14 @@ fn show_timeline(ui: &mut egui::Ui, app: &mut RushCutApp) {
             );
         }
 
-        // 4. Draw Video Clips (lane 1)
+        // 4. Draw Video Clips (lane 1). A whole group shows as selected.
+        let selected = app.selected_clips();
         let (vy, vh) = lane_ys[1];
         for clip in &app.project.timeline.video_clips {
             let x0 = origin_x + clip.timeline_start_sec as f32 * pps;
             let w = (clip.duration_sec as f32 * pps).max(18.0);
             let r = Rect::from_min_size(Pos2::new(x0, vy + 3.0), Vec2::new(w, vh - 6.0));
-            let is_sel = app.selected == SelectedItem::VideoClip(clip.id);
+            let is_sel = selected.contains(&clip.id);
             draw_styled_clip(
                 &painter,
                 r,
@@ -866,7 +830,7 @@ fn show_timeline(ui: &mut egui::Ui, app: &mut RushCutApp) {
             let x0 = origin_x + clip.timeline_start_sec as f32 * pps;
             let w = (clip.duration_sec as f32 * pps).max(18.0);
             let r = Rect::from_min_size(Pos2::new(x0, ay + 2.0), Vec2::new(w, ah - 4.0));
-            let is_sel = app.selected == SelectedItem::AudioClip(clip.id);
+            let is_sel = selected.contains(&clip.id);
 
             let peaks = app
                 .project
@@ -1026,12 +990,9 @@ enum TimelineHit {
     ZoomBody(uuid::Uuid),
     ZoomLeft(uuid::Uuid),
     ZoomRight(uuid::Uuid),
-    VideoBody(uuid::Uuid),
-    VideoLeft(uuid::Uuid),
-    VideoRight(uuid::Uuid),
-    AudioBody(uuid::Uuid),
-    AudioLeft(uuid::Uuid),
-    AudioRight(uuid::Uuid),
+    ClipBody(SelectedItem, uuid::Uuid),
+    /// `true` for the start of the clip.
+    ClipEdge(SelectedItem, uuid::Uuid, bool),
 }
 
 fn hit_test_timeline(
@@ -1067,11 +1028,11 @@ fn hit_test_timeline(
             let w = (clip.duration_sec as f32 * pps).max(18.0);
             if p.x >= x0 && p.x <= x0 + w {
                 if p.x - x0 <= EDGE_GRAB_PX {
-                    return Some(TimelineHit::VideoLeft(clip.id));
+                    return Some(TimelineHit::ClipEdge(SelectedItem::VideoClip(clip.id), clip.id, true));
                 } else if (x0 + w) - p.x <= EDGE_GRAB_PX {
-                    return Some(TimelineHit::VideoRight(clip.id));
+                    return Some(TimelineHit::ClipEdge(SelectedItem::VideoClip(clip.id), clip.id, false));
                 } else {
-                    return Some(TimelineHit::VideoBody(clip.id));
+                    return Some(TimelineHit::ClipBody(SelectedItem::VideoClip(clip.id), clip.id));
                 }
             }
         }
@@ -1086,11 +1047,11 @@ fn hit_test_timeline(
             let w = (clip.duration_sec as f32 * pps).max(18.0);
             if p.x >= x0 && p.x <= x0 + w {
                 if p.x - x0 <= EDGE_GRAB_PX {
-                    return Some(TimelineHit::AudioLeft(clip.id));
+                    return Some(TimelineHit::ClipEdge(SelectedItem::AudioClip(clip.id), clip.id, true));
                 } else if (x0 + w) - p.x <= EDGE_GRAB_PX {
-                    return Some(TimelineHit::AudioRight(clip.id));
+                    return Some(TimelineHit::ClipEdge(SelectedItem::AudioClip(clip.id), clip.id, false));
                 } else {
-                    return Some(TimelineHit::AudioBody(clip.id));
+                    return Some(TimelineHit::ClipBody(SelectedItem::AudioClip(clip.id), clip.id));
                 }
             }
         }
@@ -1115,13 +1076,27 @@ fn audio_lane_at_y(y: f32, lane_ys: &[(f32, f32)]) -> Option<AudioTrackKind> {
     None
 }
 
-fn collect_snap_points(app: &RushCutApp) -> Vec<f64> {
+/// The clip and the members of its group that start, or end, at the same time.
+fn spans_sharing_edge(app: &RushCutApp, id: uuid::Uuid, start: bool) -> Vec<ClipSpan> {
+    let members = app.project.timeline.with_groups(&[id]);
+    let mut spans = app.project.clip_spans(&members);
+    let edge = |s: &ClipSpan| if start { s.start } else { s.end() };
+    if let Some(at) = spans.iter().find(|s| s.id == id).map(edge) {
+        spans.retain(|s| (edge(s) - at).abs() < SAME_EDGE_SEC);
+    }
+    spans
+}
+
+/// 0, the playhead and the edges of every clip except `moving`.
+fn collect_snap_points(app: &RushCutApp, moving: &[uuid::Uuid]) -> Vec<f64> {
     let mut pts = vec![0.0, app.playhead_sec];
-    for c in &app.project.timeline.video_clips {
+    let clips = &app.project.timeline.video_clips;
+    for c in clips.iter().filter(|c| !moving.contains(&c.id)) {
         pts.push(c.timeline_start_sec);
         pts.push(c.timeline_end_sec());
     }
-    for c in &app.project.timeline.audio_clips {
+    let clips = &app.project.timeline.audio_clips;
+    for c in clips.iter().filter(|c| !moving.contains(&c.id)) {
         pts.push(c.timeline_start_sec);
         pts.push(c.timeline_end_sec());
     }
@@ -1146,6 +1121,34 @@ fn snap_value(val: f64, targets: &[f64], thresh: f64) -> (f64, Option<f64>) {
     (best, snapped)
 }
 
+/// Applies a typed start or length to the clip and what is grouped with it.
+fn move_or_extend(app: &mut RushCutApp, id: uuid::Uuid, move_by: f64, extend_by: f64) {
+    if move_by != 0.0 {
+        let spans = app.project.clip_spans(&app.selected_clips());
+        app.project.timeline.move_clips(&spans, move_by);
+    }
+    if extend_by != 0.0 {
+        let spans = spans_sharing_edge(app, id, false);
+        app.project.timeline.trim_ends(&spans, extend_by);
+    }
+}
+
+fn group_hint(ui: &mut egui::Ui, app: &RushCutApp) {
+    let clips = app.selected_clips();
+    let text = if app.project.timeline.is_one_group(&clips) {
+        format!(
+            "Grouped: these {} clips move, trim and get deleted together. Ungroup them to edit one alone.",
+            clips.len()
+        )
+    } else if clips.len() > 1 {
+        format!("{} clips selected. Group them to keep them together.", clips.len())
+    } else {
+        return;
+    };
+    ui.add_space(4.0);
+    ui.label(RichText::new(text).size(11.5).color(theme::TEXT_MUTED));
+}
+
 fn show_inspector(ui: &mut egui::Ui, app: &mut RushCutApp) {
     // 1. Selected Item Card
     theme::studio_card(ui, |ui| match app.selected {
@@ -1153,10 +1156,20 @@ fn show_inspector(ui: &mut egui::Ui, app: &mut RushCutApp) {
             theme::section_label(ui, "Zoom");
             ui.add_space(4.0);
             ui.label(
-                RichText::new("Click the preview to choose what to zoom in on.")
+                RichText::new("Drag the frame on the preview to what you want to show. Drag a corner to zoom more or less.")
                     .size(11.5)
-                    .color(theme::ACCENT_PURPLE),
+                    .color(theme::TEXT_SECONDARY),
             );
+            ui.add_space(6.0);
+            ui.columns(2, |cols| {
+                if theme::tab_button(&mut cols[0], "Choose area", !app.zoom_result).clicked() {
+                    app.zoom_result = false;
+                }
+                if theme::tab_button(&mut cols[1], "See result", app.zoom_result).clicked() {
+                    app.zoom_result = true;
+                    app.show_full_zoom(id);
+                }
+            });
             ui.add_space(6.0);
             let mut changed = false;
             let mut delete_me = false;
@@ -1168,13 +1181,13 @@ fn show_inspector(ui: &mut egui::Ui, app: &mut RushCutApp) {
                 .find(|z| z.id == id)
             {
                 changed |= ui
-                    .add(egui::Slider::new(&mut seg.scale, 1.1..=3.5).text("Scale"))
+                    .add(egui::Slider::new(&mut seg.scale, MIN_ZOOM..=MAX_ZOOM).fixed_decimals(2).text("Scale"))
                     .changed();
                 changed |= ui
-                    .add(egui::Slider::new(&mut seg.target_x, 0.0..=1.0).text("Across"))
+                    .add(egui::Slider::new(&mut seg.target_x, 0.0..=1.0).fixed_decimals(2).text("Across"))
                     .changed();
                 changed |= ui
-                    .add(egui::Slider::new(&mut seg.target_y, 0.0..=1.0).text("Down"))
+                    .add(egui::Slider::new(&mut seg.target_y, 0.0..=1.0).fixed_decimals(2).text("Down"))
                     .changed();
                 ui.horizontal(|ui| {
                     changed |= ui
@@ -1196,10 +1209,10 @@ fn show_inspector(ui: &mut egui::Ui, app: &mut RushCutApp) {
                 });
                 seg.end_sec = seg.end_sec.max(seg.start_sec + 0.4);
                 changed |= ui
-                    .add(egui::Slider::new(&mut seg.transition_in_sec, 0.1..=1.0).text("Ease in"))
+                    .add(egui::Slider::new(&mut seg.transition_in_sec, 0.1..=1.0).fixed_decimals(2).text("Ease in"))
                     .changed();
                 changed |= ui
-                    .add(egui::Slider::new(&mut seg.transition_out_sec, 0.1..=1.0).text("Ease out"))
+                    .add(egui::Slider::new(&mut seg.transition_out_sec, 0.1..=1.0).fixed_decimals(2).text("Ease out"))
                     .changed();
 
                 ui.horizontal(|ui| {
@@ -1234,6 +1247,7 @@ fn show_inspector(ui: &mut egui::Ui, app: &mut RushCutApp) {
             let mut changed = false;
             let mut delete_me = false;
             let clips = &app.project.timeline.video_clips;
+            let (mut move_by, mut extend_by) = (0.0, 0.0);
             let clip_source_dur = clips
                 .iter()
                 .find(|c| c.id == id)
@@ -1248,10 +1262,12 @@ fn show_inspector(ui: &mut egui::Ui, app: &mut RushCutApp) {
             {
                 ui.text_edit_singleline(&mut clip.name);
                 let source_dur = clip_source_dur.unwrap_or(7200.0);
+                let mut start = clip.timeline_start_sec;
+                let mut duration = clip.duration_sec;
                 ui.horizontal(|ui| {
                     changed |= ui
                         .add(
-                            egui::DragValue::new(&mut clip.timeline_start_sec)
+                            egui::DragValue::new(&mut start)
                                 .speed(0.05)
                                 .range(0.0..=7200.0)
                                 .prefix("Start ")
@@ -1260,7 +1276,7 @@ fn show_inspector(ui: &mut egui::Ui, app: &mut RushCutApp) {
                         .changed();
                     changed |= ui
                         .add(
-                            egui::DragValue::new(&mut clip.duration_sec)
+                            egui::DragValue::new(&mut duration)
                                 .speed(0.05)
                                 .range(0.1..=7200.0)
                                 .prefix("Dur ")
@@ -1277,6 +1293,7 @@ fn show_inspector(ui: &mut egui::Ui, app: &mut RushCutApp) {
                             .suffix("s"),
                     )
                     .changed();
+                extend_by = duration - clip.duration_sec;
                 // Changing speed plays the same part of the video, so the clip gets
                 // shorter or longer.
                 let old_speed = clip.speed.max(0.1);
@@ -1292,15 +1309,17 @@ fn show_inspector(ui: &mut egui::Ui, app: &mut RushCutApp) {
                 clip.duration_sec = clip.duration_sec.min(longest).max(0.1);
                 ui.add(egui::Slider::new(&mut clip.volume, 0.0..=2.0).text("Volume"));
                 ui.checkbox(&mut clip.muted, "Mute the video's own audio");
+                move_by = start - clip.timeline_start_sec;
                 ui.add_space(6.0);
                 if ui.button("Delete and close gap").clicked() {
                     delete_me = true;
                 }
             }
             if delete_me {
-                app.project.timeline.delete_video_clip(id, true);
-                app.selected = SelectedItem::None;
-                changed = true;
+                app.delete_selected();
+            } else {
+                move_or_extend(app, id, move_by, extend_by);
+                group_hint(ui, app);
             }
             if changed {
                 app.preview_dirty = true;
@@ -1310,6 +1329,7 @@ fn show_inspector(ui: &mut egui::Ui, app: &mut RushCutApp) {
             theme::section_label(ui, "Audio clip");
             ui.add_space(6.0);
             let mut delete_me = false;
+            let (mut move_by, mut extend_by) = (0.0, 0.0);
             if let Some(clip) = app
                 .project
                 .timeline
@@ -1323,16 +1343,18 @@ fn show_inspector(ui: &mut egui::Ui, app: &mut RushCutApp) {
                         .size(11.0)
                         .color(theme::TEXT_MUTED),
                 );
+                let mut start = clip.timeline_start_sec;
+                let mut duration = clip.duration_sec;
                 ui.horizontal(|ui| {
                     ui.add(
-                        egui::DragValue::new(&mut clip.timeline_start_sec)
+                        egui::DragValue::new(&mut start)
                             .speed(0.05)
                             .range(0.0..=7200.0)
                             .prefix("Start ")
                             .suffix("s"),
                     );
                     ui.add(
-                        egui::DragValue::new(&mut clip.duration_sec)
+                        egui::DragValue::new(&mut duration)
                             .speed(0.05)
                             .range(0.1..=7200.0)
                             .prefix("Dur ")
@@ -1344,14 +1366,18 @@ fn show_inspector(ui: &mut egui::Ui, app: &mut RushCutApp) {
                 ui.add(egui::Slider::new(&mut clip.fade_out_sec, 0.0..=2.0).text("Fade out"));
                 ui.checkbox(&mut clip.duck_other_tracks, "Lower other audio while this plays");
                 ui.checkbox(&mut clip.muted, "Mute");
+                move_by = start - clip.timeline_start_sec;
+                extend_by = duration - clip.duration_sec;
                 ui.add_space(6.0);
                 if ui.button("Delete").clicked() {
                     delete_me = true;
                 }
             }
             if delete_me {
-                app.project.timeline.delete_audio_clip(id);
-                app.selected = SelectedItem::None;
+                app.delete_selected();
+            } else {
+                move_or_extend(app, id, move_by, extend_by);
+                group_hint(ui, app);
             }
         }
         SelectedItem::None => {

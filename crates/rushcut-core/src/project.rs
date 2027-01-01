@@ -1,6 +1,6 @@
 use crate::canvas::CanvasStyle;
 use crate::preset::{ExportPreset, HardwareEncoder};
-use crate::timeline::{AudioClip, Timeline, VideoClip};
+use crate::timeline::{AudioClip, ClipSpan, Timeline, VideoClip};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,9 @@ pub const PROJECT_EXT: &str = "rushcut";
 pub const MEDIA_DIR: &str = "Media";
 /// Default destination of rendered videos, inside the project folder.
 pub const EXPORTS_DIR: &str = "Exports";
+
+/// Version of the project file. Files without one are 0: their clips have no groups.
+const FORMAT: u32 = 1;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum AssetKind {
@@ -38,6 +41,8 @@ pub struct MediaAsset {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
+    #[serde(default)]
+    format: u32,
     pub id: Uuid,
     pub name: String,
     pub created_at: DateTime<Utc>,
@@ -57,6 +62,7 @@ impl Default for Project {
 impl Project {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
+            format: FORMAT,
             id: Uuid::new_v4(),
             name: name.into(),
             created_at: Utc::now(),
@@ -83,6 +89,57 @@ impl Project {
     pub fn max_audio_duration(&self, clip: &AudioClip) -> f64 {
         self.asset(clip.asset_id)
             .map_or(f64::MAX, |a| a.duration_sec - clip.source_in_sec)
+    }
+
+    /// Current place of the given clips, to move or trim them from.
+    pub fn clip_spans(&self, ids: &[Uuid]) -> Vec<ClipSpan> {
+        let t = &self.timeline;
+        let video = t.video_clips.iter().map(|c| ClipSpan {
+            id: c.id,
+            start: c.timeline_start_sec,
+            source_in: c.source_in_sec,
+            duration: c.duration_sec,
+            speed: c.speed.max(0.1) as f64,
+            longest: self.max_video_duration(c),
+        });
+        let audio = t.audio_clips.iter().map(|c| ClipSpan {
+            id: c.id,
+            start: c.timeline_start_sec,
+            source_in: c.source_in_sec,
+            duration: c.duration_sec,
+            speed: 1.0,
+            longest: self.max_audio_duration(c),
+        });
+        video.chain(audio).filter(|s| ids.contains(&s.id)).collect()
+    }
+
+    /// Groups recorded videos with their own sound, where the two still line up.
+    fn group_recordings(&mut self) {
+        let mut groups = Vec::new();
+        for v in &self.timeline.video_clips {
+            let Some(video) = self.asset(v.asset_id) else { continue };
+            let mut ids = vec![v.id];
+            for a in &self.timeline.audio_clips {
+                let recorded_with = self.asset(a.asset_id).is_some_and(|s| {
+                    [" (System)", " (Mic)"]
+                        .iter()
+                        .any(|end| s.name.strip_suffix(end) == Some(video.name.as_str()))
+                });
+                let close = |x: f64, y: f64| (x - y).abs() < 0.01;
+                if recorded_with
+                    && close(a.timeline_start_sec, v.timeline_start_sec)
+                    && close(a.source_in_sec, v.source_in_sec)
+                {
+                    ids.push(a.id);
+                }
+            }
+            if ids.len() > 1 {
+                groups.push(ids);
+            }
+        }
+        for ids in groups {
+            self.timeline.group(&ids);
+        }
     }
 
     pub fn add_asset(&mut self, asset: MediaAsset) -> Uuid {
@@ -159,6 +216,10 @@ impl Project {
                 *media = dir.join(media.components().collect::<PathBuf>());
             }
         }
+        if project.format < 1 {
+            project.group_recordings();
+        }
+        project.format = FORMAT;
         Ok(project)
     }
 

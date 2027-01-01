@@ -34,6 +34,10 @@ impl ZoomEasing {
     }
 }
 
+/// Smallest and largest magnification a zoom can have.
+pub const MIN_ZOOM: f32 = 1.1;
+pub const MAX_ZOOM: f32 = 4.0;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ZoomSegment {
     pub id: Uuid,
@@ -61,7 +65,7 @@ impl ZoomSegment {
             end_sec: start_sec.max(0.0) + dur,
             transition_in_sec: trans,
             transition_out_sec: trans,
-            scale: scale.clamp(1.0, 4.0),
+            scale: scale.clamp(1.0, MAX_ZOOM),
             target_x: target_x.clamp(0.0, 1.0),
             target_y: target_y.clamp(0.0, 1.0),
             easing: ZoomEasing::Snappy,
@@ -71,6 +75,38 @@ impl ZoomSegment {
 
     pub fn duration_sec(&self) -> f64 {
         (self.end_sec - self.start_sec).max(0.0)
+    }
+
+    /// Part of the picture shown at full zoom, as `(x, y, size)` in 0..=1 of the picture.
+    /// It has the proportions of the picture, so one size covers both directions.
+    pub fn area(&self) -> (f32, f32, f32) {
+        let size = 1.0 / self.scale.clamp(1.0, MAX_ZOOM);
+        let corner = |center: f32| (center - size * 0.5).clamp(0.0, 1.0 - size);
+        (corner(self.target_x), corner(self.target_y), size)
+    }
+
+    /// Zooms on this part of the picture, moved inside it if needed.
+    pub fn set_area(&mut self, x: f32, y: f32, size: f32) {
+        self.scale = (1.0 / size.max(1e-3)).clamp(MIN_ZOOM, MAX_ZOOM);
+        let size = 1.0 / self.scale;
+        self.target_x = x.clamp(0.0, 1.0 - size) + size * 0.5;
+        self.target_y = y.clamp(0.0, 1.0 - size) + size * 0.5;
+        // Chosen by hand, so Auto zoom must not replace it.
+        self.auto_generated = false;
+    }
+
+    /// Zooms on the square between `anchor` and `pointer`, which starts at `anchor`.
+    pub fn stretch_area(&mut self, anchor: (f32, f32), pointer: (f32, f32)) {
+        let (dx, dy) = (pointer.0 - anchor.0, pointer.1 - anchor.1);
+        let room = |from: f32, d: f32| if d < 0.0 { from } else { 1.0 - from };
+        let size = dx
+            .abs()
+            .max(dy.abs())
+            .min(room(anchor.0, dx))
+            .min(room(anchor.1, dy))
+            .clamp(1.0 / MAX_ZOOM, 1.0 / MIN_ZOOM);
+        let corner = |from: f32, d: f32| if d < 0.0 { from - size } else { from };
+        self.set_area(corner(anchor.0, dx), corner(anchor.1, dy), size);
     }
 
     /// Returns 0.0 (unzoomed) ..= 1.0 (full zoom) weight at `time_sec`.
@@ -119,7 +155,7 @@ impl ZoomViewport {
     /// Computes the clamped pixel crop rectangle `(x, y, w, h)` in source coordinates.
     /// Always stays strictly within `[0, src_w] x [0, src_h]`.
     pub fn crop_rect(&self, src_w: u32, src_h: u32) -> (f32, f32, f32, f32) {
-        let s = self.scale.clamp(1.0, 4.0);
+        let s = self.scale.clamp(1.0, MAX_ZOOM);
         let crop_w = (src_w as f32) / s;
         let crop_h = (src_h as f32) / s;
 
@@ -259,6 +295,36 @@ mod tests {
         assert!(x + w <= 1920.01 && y + h <= 1080.01);
         assert!((w - 960.0).abs() < 0.01);
         assert!((h - 540.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_zoom_shows_exactly_the_chosen_area() {
+        let mut z = ZoomSegment::new(0.0, 2.0, 2.0, 0.5, 0.5);
+        let check = |z: &ZoomSegment, x: f32, y: f32, size: f32| {
+            let shown = evaluate_zoom(std::slice::from_ref(z), 1.0).crop_rect(1000, 1000);
+            let area = z.area();
+            for (got, want) in [
+                (area.0, x),
+                (area.1, y),
+                (area.2, size),
+                (shown.0 / 1000.0, x),
+                (shown.1 / 1000.0, y),
+                (shown.2 / 1000.0, size),
+            ] {
+                assert!((got - want).abs() < 1e-4, "{got} is not {want}");
+            }
+        };
+        z.set_area(0.1, 0.3, 0.4);
+        check(&z, 0.1, 0.3, 0.4);
+        z.set_area(0.9, -1.0, 0.5);
+        check(&z, 0.5, 0.0, 0.5);
+        z.stretch_area((0.2, 0.2), (0.5, 0.7));
+        check(&z, 0.2, 0.2, 0.5);
+        // Towards the top left, stopped by the border, then by the largest zoom.
+        z.stretch_area((0.4, 0.8), (-0.3, 0.0));
+        check(&z, 0.0, 0.4, 0.4);
+        z.stretch_area((0.95, 0.95), (1.0, 1.0));
+        check(&z, 0.75, 0.75, 0.25);
     }
 
     #[test]
