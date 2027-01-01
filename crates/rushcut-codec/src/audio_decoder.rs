@@ -13,7 +13,7 @@ use symphonia::core::probe::Hint;
 pub const TARGET_SAMPLE_RATE: u32 = 48_000;
 
 /// Decodes ANY supported audio or video file (WAV, MP3, AAC, M4A, MP4, FLAC, OGG, AIFF)
-/// into interleaved stereo `f32` PCM at 48 kHz — 100% pure Rust!
+/// into interleaved stereo `f32` PCM at 48 kHz.
 pub fn decode_audio_to_stereo_48k(path: &Path) -> Result<Vec<f32>> {
     // Fast direct WAV path
     if path
@@ -67,8 +67,12 @@ fn decode_with_symphonia(path: &Path) -> Result<Vec<f32>> {
     )?;
 
     let mut format = probed.format;
+    // In a video, the first track is usually the picture.
+    let codecs = symphonia::default::get_codecs();
     let track = format
-        .default_track()
+        .tracks()
+        .iter()
+        .find(|t| codecs.get_codec(t.codec_params.codec).is_some())
         .ok_or_else(|| anyhow!("No audio track found in {:?}", path))?;
 
     let track_id = track.id;
@@ -83,8 +87,7 @@ fn decode_with_symphonia(path: &Path) -> Result<Vec<f32>> {
         .unwrap_or(2)
         .max(1);
 
-    let mut decoder =
-        symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
+    let mut decoder = codecs.make(&track.codec_params, &DecoderOptions::default())?;
 
     let mut interleaved_raw = Vec::<f32>::new();
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
@@ -115,8 +118,29 @@ fn decode_with_symphonia(path: &Path) -> Result<Vec<f32>> {
         }
     }
 
-    let stereo = to_stereo(&interleaved_raw, channels);
+    let skipped = (silence_before_sound(path) * sample_rate as f64).round() as usize * channels;
+    let stereo = to_stereo(&interleaved_raw[skipped.min(interleaved_raw.len())..], channels);
     Ok(resample_stereo(&stereo, sample_rate, TARGET_SAMPLE_RATE))
+}
+
+/// Seconds of silence that AAC encoders put first and that an MP4 file says to skip. Symphonia
+/// doesn't, which would make the sound late on the picture.
+fn silence_before_sound(path: &Path) -> f64 {
+    let find = || {
+        let mp4 = mp4::read_mp4(File::open(path).ok()?).ok()?;
+        let track = mp4
+            .tracks()
+            .values()
+            .find(|t| matches!(t.track_type(), Ok(mp4::TrackType::Audio)))?;
+        let edits = track.trak.edts.as_ref()?.elst.as_ref()?;
+        // Several entries describe an actual edit, not the encoder's silence.
+        let [edit] = edits.entries.as_slice() else {
+            return None;
+        };
+        Some(edit.media_time as f64 / track.timescale().max(1) as f64)
+    };
+    // The encoder's silence lasts well under a second.
+    find().filter(|s| *s < 1.0).unwrap_or(0.0)
 }
 
 fn to_stereo(raw: &[f32], ch: usize) -> Vec<f32> {

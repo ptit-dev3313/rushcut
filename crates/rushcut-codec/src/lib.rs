@@ -1,6 +1,8 @@
+mod aac;
 pub mod audio_decoder;
 pub mod mp4_decoder;
 pub mod mp4_encoder;
+mod mp4_muxer;
 
 pub use audio_decoder::decode_audio_to_stereo_48k;
 pub use mp4_decoder::{
@@ -28,13 +30,24 @@ mod tests {
                 height: h,
                 fps,
                 video_bitrate_bps: 1_500_000,
-                audio_sample_rate: Some(48_000),
-                audio_bitrate_bps: 128_000,
                 title: Some("Roundtrip Test".into()),
+                expected_frames: Some(6),
                 realtime: false,
             },
         )
         .expect("create writer");
+
+        // 0.2s of stereo 440Hz sine wave
+        let frames = 9_600usize;
+        let mut pcm = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let s = ((i as f32 * 440.0 * std::f32::consts::TAU) / 48_000.0).sin() * 0.25;
+            pcm.push(s);
+            pcm.push(s);
+        }
+        writer
+            .set_stereo_audio(pcm, 48_000, 128_000)
+            .expect("write AAC audio");
 
         // Write 6 RGBA gradient frames
         for f in 0..6u8 {
@@ -48,17 +61,6 @@ mod tests {
             writer.write_rgba_frame(&rgba).expect("write video frame");
         }
 
-        // Write 0.2s of stereo 440Hz sine wave
-        let frames = 9_600usize;
-        let mut pcm = Vec::with_capacity(frames * 2);
-        for i in 0..frames {
-            let s = ((i as f32 * 440.0 * std::f32::consts::TAU) / 48_000.0).sin() * 0.25;
-            pcm.push(s);
-            pcm.push(s);
-        }
-        writer
-            .write_stereo_f32_audio(&pcm)
-            .expect("write AAC audio");
         writer.finish().expect("finalize MP4");
 
         let info = probe_media(&tmp).expect("probe generated MP4");

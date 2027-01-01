@@ -21,50 +21,9 @@ accepted = [
     "Zlib",
 ]
 
-[fdk-aac-rs.clarify]
+# Its own manifest only mentions the Rust wrapper, not Fraunhofer's code inside.
+[fdk-aac-sys.clarify]
 license = "FDK-AAC"
-[[fdk-aac-rs.clarify.files]]
-path = "LICENSE.txt"
-checksum = "95ec80da40b4af12ad4c4f3158c9cfb80f2479f3246e4260cb600827cc8c7836"
-
-[fdk-aac-rs-aacenc.clarify]
-license = "FDK-AAC"
-[[fdk-aac-rs-aacenc.clarify.files]]
-path = "LICENSE.txt"
-checksum = "95ec80da40b4af12ad4c4f3158c9cfb80f2479f3246e4260cb600827cc8c7836"
-
-[fdk-aac-rs-fdk.clarify]
-license = "FDK-AAC"
-[[fdk-aac-rs-fdk.clarify.files]]
-path = "LICENSE.txt"
-checksum = "95ec80da40b4af12ad4c4f3158c9cfb80f2479f3246e4260cb600827cc8c7836"
-
-[fdk-aac-rs-pcmutils.clarify]
-license = "FDK-AAC"
-[[fdk-aac-rs-pcmutils.clarify.files]]
-path = "LICENSE.txt"
-checksum = "95ec80da40b4af12ad4c4f3158c9cfb80f2479f3246e4260cb600827cc8c7836"
-
-[fdk-aac-rs-sacenc.clarify]
-license = "FDK-AAC"
-[[fdk-aac-rs-sacenc.clarify.files]]
-path = "LICENSE.txt"
-checksum = "95ec80da40b4af12ad4c4f3158c9cfb80f2479f3246e4260cb600827cc8c7836"
-
-[fdk-aac-rs-sbrenc.clarify]
-license = "FDK-AAC"
-[[fdk-aac-rs-sbrenc.clarify.files]]
-path = "LICENSE.txt"
-checksum = "95ec80da40b4af12ad4c4f3158c9cfb80f2479f3246e4260cb600827cc8c7836"
-
-[fdk-aac-rs-tpdec.clarify]
-license = "FDK-AAC"
-[[fdk-aac-rs-tpdec.clarify.files]]
-path = "LICENSE.txt"
-checksum = "95ec80da40b4af12ad4c4f3158c9cfb80f2479f3246e4260cb600827cc8c7836"
-
-[fdk-aac-rs-tpenc.clarify]
-license = "FDK-AAC"
-[[fdk-aac-rs-tpenc.clarify.files]]
-path = "LICENSE.txt"
+[[fdk-aac-sys.clarify.files]]
+path = "aac/NOTICE"
 checksum = "95ec80da40b4af12ad4c4f3158c9cfb80f2479f3246e4260cb600827cc8c7836"

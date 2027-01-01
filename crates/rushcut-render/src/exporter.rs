@@ -1,13 +1,14 @@
 use crate::audio_mix::{mix_timeline_to_pcm, MASTER_SAMPLE_RATE};
 use crate::compositor::{compose_frame, RgbaFrame};
 use anyhow::{anyhow, Result};
-use crossbeam_channel::Sender;
+use crossbeam_channel::{bounded, Sender};
 use rushcut_codec::{Mp4EncoderConfig, Mp4VideoStream, Mp4VideoWriter};
 use rushcut_core::{evaluate_zoom, CursorTrack, Project};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread;
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -29,8 +30,8 @@ pub struct ExportProgress {
 
 /// Export pipeline:
 /// Decodes rushes (`mp4` + `openh264`), composites Cap-style smooth zooms & canvas (`rayon`),
-/// mixes multi-track audio (`hound` + `symphonia`), encodes H.264 + AAC-LC (`openh264` + `fdk-aac-rs`),
-/// and muxes a fast-start YouTube-ready MP4 (`muxide`). Zero external FFmpeg required!
+/// mixes multi-track audio (`hound` + `symphonia`), encodes H.264 + AAC-LC (`openh264` + `fdk-aac`),
+/// and writes an MP4 that can start playing before it is fully downloaded (`mp4`).
 ///
 /// Renders to a `.part` file first, so a cancelled or failed export never leaves a broken
 /// video behind or destroys the previous one.
@@ -62,6 +63,13 @@ pub fn export_project(
     Ok(job.output_path)
 }
 
+/// Rendered frames waiting for the encoder. A 4K one takes 33 MB.
+const FRAMES_AHEAD: usize = 2;
+
+fn total_frames(project: &Project) -> u64 {
+    (project.timeline.total_duration_sec() * project.export_preset.fps() as f64).ceil() as u64
+}
+
 fn render_to(
     job: &ExportJob,
     part: &Path,
@@ -76,7 +84,7 @@ fn render_to(
 
     let (out_w, out_h) = project.export_preset.resolution();
     let fps = project.export_preset.fps();
-    let total_frames = (total_dur * fps as f64).ceil() as u64;
+    let total_frames = total_frames(project);
 
     let _ = progress_tx.send(ExportProgress {
         stage: "Mixing audio...".into(),
@@ -90,7 +98,6 @@ fn render_to(
 
     // 1. Mix multi-track audio to stereo 48kHz f32 PCM
     let pcm = mix_timeline_to_pcm(project)?;
-    let has_audio = !pcm.is_empty();
 
     // 2. Load any cursor telemetry tracks referenced by assets
     let mut cursor_tracks: HashMap<Uuid, CursorTrack> = HashMap::new();
@@ -110,14 +117,49 @@ fn render_to(
             height: out_h,
             fps,
             video_bitrate_bps: project.export_preset.video_bitrate_kbps() * 1000,
-            audio_sample_rate: has_audio.then_some(MASTER_SAMPLE_RATE),
-            audio_bitrate_bps: project.export_preset.audio_bitrate_kbps() * 1000,
             title: Some(project.name.clone()),
+            expected_frames: Some(total_frames),
             realtime: false,
         },
     )?;
 
-    // 4. Render timeline frame-by-frame with sequential MP4 H.264 stream decoder
+    writer.set_stereo_audio(
+        pcm,
+        MASTER_SAMPLE_RATE,
+        project.export_preset.audio_bitrate_kbps() * 1000,
+    )?;
+
+    // 4. Encode on another thread: each frame is drawn while the previous ones are encoded.
+    let (frames_tx, frames_rx) = bounded::<Vec<u8>>(FRAMES_AHEAD);
+    thread::scope(|scope| {
+        let encoder = scope.spawn(move || -> Result<Mp4VideoWriter> {
+            for frame in frames_rx {
+                writer.write_rgba_frame(&frame)?;
+            }
+            Ok(writer)
+        });
+        let rendered = render_frames(job, &cursor_tracks, frames_tx, progress_tx, cancel_flag);
+        let writer = encoder
+            .join()
+            .map_err(|_| anyhow!("The video encoder crashed"))??;
+        rendered?;
+        writer.finish()
+    })
+}
+
+/// Draws every frame of the timeline and sends it to the encoder.
+fn render_frames(
+    job: &ExportJob,
+    cursor_tracks: &HashMap<Uuid, CursorTrack>,
+    frames: Sender<Vec<u8>>,
+    progress_tx: &Sender<ExportProgress>,
+    cancel_flag: &AtomicBool,
+) -> Result<()> {
+    let project = &job.project;
+    let (out_w, out_h) = project.export_preset.resolution();
+    let fps = project.export_preset.fps();
+    let total_frames = total_frames(project);
+
     let black_src = RgbaFrame::solid(out_w, out_h, [10, 12, 16, 255]);
     let mut active_stream: Option<(Uuid, Mp4VideoStream)> = None;
 
@@ -166,10 +208,13 @@ fn render_to(
         };
 
         let composed = compose_frame(&src_frame, out_w, out_h, zoom, &project.canvas, cursor_state);
-        writer.write_rgba_frame(&composed.data)?;
+        // Fails only if the encoder stopped with an error, reported by the caller.
+        if frames.send(composed.data).is_err() {
+            break;
+        }
 
         if frame_idx % 8 == 0 || frame_idx + 1 == total_frames {
-            let pct = 0.05 + 0.85 * (frame_idx as f32 / total_frames.max(1) as f32);
+            let pct = 0.05 + 0.94 * (frame_idx as f32 / total_frames.max(1) as f32);
             let _ = progress_tx.send(ExportProgress {
                 stage: format!(
                     "Rendering frame {} of {}",
@@ -185,21 +230,5 @@ fn render_to(
             });
         }
     }
-
-    // 5. Encode & mux AAC-LC audio track into the MP4
-    if has_audio {
-        let _ = progress_tx.send(ExportProgress {
-            stage: "Encoding audio and finishing the file...".into(),
-            progress: 0.92,
-            current_frame: total_frames,
-            total_frames,
-            done: false,
-            error: None,
-            output_path: None,
-        });
-        writer.write_stereo_f32_audio(&pcm)?;
-    }
-
-    writer.finish()?;
     Ok(())
 }

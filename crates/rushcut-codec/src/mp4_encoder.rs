@@ -1,17 +1,14 @@
-use anyhow::{anyhow, Result};
-use fdk_aac_rs::encoder::{
-    Aot, Bitrate as AacBitrate, ChannelMode, Encoder as AacEncoder, EncoderError, Transport,
-};
-use muxide::api::{AacProfile, AudioCodec, Metadata, Muxer, MuxerBuilder, VideoCodec};
+use crate::aac::AacTrack;
+use crate::mp4_muxer::{Mp4Muxer, VideoTrack};
+use anyhow::{anyhow, bail, Result};
 use openh264::encoder::{
-    BitRate, Complexity, Encoder as H264Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod,
+    BitRate, Complexity, EncodedBitStream, Encoder as H264Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod,
     RateControlMode, UsageType, VuiConfig,
 };
 use openh264::formats::YUVSlices;
 use openh264::{OpenH264API, Timestamp};
 use rayon::prelude::*;
 use std::fs::File;
-use std::io::BufWriter;
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -20,9 +17,10 @@ pub struct Mp4EncoderConfig {
     pub height: u32,
     pub fps: u32,
     pub video_bitrate_bps: u32,
-    pub audio_sample_rate: Option<u32>,
-    pub audio_bitrate_bps: u32,
     pub title: Option<String>,
+    /// Number of frames to come, if known. The video can then start playing online before it is
+    /// fully downloaded.
+    pub expected_frames: Option<u64>,
     /// Favors speed over compression, for live capture.
     pub realtime: bool,
 }
@@ -34,26 +32,25 @@ struct I420 {
     v: Vec<u8>,
 }
 
-/// MP4 writer: OpenH264 (H.264, C++) + fdk-aac-rs (AAC-LC) + Muxide (fast-start MP4).
-/// Zero external FFmpeg binaries required!
+/// Encodes frames (OpenH264) and sound (Fraunhofer's AAC encoder) into an MP4 file.
 pub struct Mp4VideoWriter {
-    width: u32,
-    height: u32,
-    fps: u32,
+    cfg: Mp4EncoderConfig,
     h264: H264Encoder,
-    muxer: Muxer<BufWriter<File>>,
+    /// Handed to the muxer at the first frame, which describes the video format.
+    file: Option<File>,
+    muxer: Option<Mp4Muxer>,
+    audio: Option<AacTrack>,
     yuv: I420,
     last_pts: f64,
     frame_index: u64,
-    audio_sample_rate: Option<u32>,
-    audio_bitrate_bps: u32,
 }
 
 impl Mp4VideoWriter {
-    pub fn create(path: &Path, cfg: Mp4EncoderConfig) -> Result<Self> {
-        let width = (cfg.width & !1).max(2);
-        let height = (cfg.height & !1).max(2);
-        let fps = cfg.fps.max(1);
+    pub fn create(path: &Path, mut cfg: Mp4EncoderConfig) -> Result<Self> {
+        cfg.width = (cfg.width & !1).max(2);
+        cfg.height = (cfg.height & !1).max(2);
+        cfg.fps = cfg.fps.max(1);
+        let (width, height, fps) = (cfg.width, cfg.height, cfg.fps);
 
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -80,31 +77,20 @@ impl Mp4VideoWriter {
         let h264 = H264Encoder::with_api_config(OpenH264API::from_source(), enc_cfg)
             .map_err(|e| anyhow!("Failed to initialize OpenH264 encoder: {}", e))?;
 
-        let file = File::create(path)?;
-        let writer = BufWriter::new(file);
-
-        let mut builder = MuxerBuilder::new(writer)
-            .video(VideoCodec::H264, width, height, fps as f64)
-            .with_fast_start(true);
-
-        if let Some(sr) = cfg.audio_sample_rate {
-            builder = builder.audio(AudioCodec::Aac(AacProfile::Lc), sr, 2);
-        }
-
-        if let Some(title) = cfg.title {
-            builder = builder.with_metadata(Metadata::new().with_title(title).with_current_time());
-        }
-
-        let muxer = builder
-            .build()
-            .map_err(|e| anyhow!("Failed to initialize MP4 muxer: {}", e))?;
+        // Opened right away, so that a folder that can't be written to is reported at once.
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
 
         Ok(Self {
-            width,
-            height,
-            fps,
+            cfg,
             h264,
-            muxer,
+            file: Some(file),
+            muxer: None,
+            audio: None,
             yuv: I420 {
                 y: vec![0; (width * height) as usize],
                 u: vec![0; (width * height / 4) as usize],
@@ -112,22 +98,33 @@ impl Mp4VideoWriter {
             },
             last_pts: -1.0,
             frame_index: 0,
-            audio_sample_rate: cfg.audio_sample_rate,
-            audio_bitrate_bps: cfg.audio_bitrate_bps,
         })
+    }
+
+    /// Encodes the soundtrack, given as interleaved stereo samples. Call it before the first frame, so
+    /// that sound and picture can be stored side by side.
+    pub fn set_stereo_audio(&mut self, pcm: Vec<f32>, sample_rate: u32, bitrate: u32) -> Result<()> {
+        if self.muxer.is_some() {
+            bail!("the sound must be set before the first frame");
+        }
+        if !pcm.is_empty() {
+            let bitrate = bitrate.clamp(64_000, 320_000);
+            self.audio = Some(AacTrack::encode(pcm, sample_rate, bitrate)?);
+        }
+        Ok(())
     }
 
     /// Encodes a BGRA frame captured at `pts` seconds. Live capture can't keep a perfectly
     /// steady rate, so frames must carry their real time or playback speed would be wrong.
     pub fn write_bgra_frame_at(&mut self, bgra: &[u8], pts: f64) -> Result<()> {
-        self.yuv.convert::<2, 0>(bgra, self.width as usize);
+        self.yuv.convert::<2, 0>(bgra, self.cfg.width as usize);
         self.encode_current_yuv(pts)
     }
 
     /// Encodes one RGBA frame at the next position of the constant frame rate.
     pub fn write_rgba_frame(&mut self, rgba: &[u8]) -> Result<()> {
-        self.yuv.convert::<0, 2>(rgba, self.width as usize);
-        self.encode_current_yuv(self.frame_index as f64 / self.fps as f64)
+        self.yuv.convert::<0, 2>(rgba, self.cfg.width as usize);
+        self.encode_current_yuv(self.frame_index as f64 / self.cfg.fps as f64)
     }
 
     fn encode_current_yuv(&mut self, pts: f64) -> Result<()> {
@@ -136,7 +133,7 @@ impl Mp4VideoWriter {
         if self.frame_index == 0 {
             self.h264.force_intra_frame();
         }
-        let (w, h) = (self.width as usize, self.height as usize);
+        let (w, h) = (self.cfg.width as usize, self.cfg.height as usize);
         let source = YUVSlices::new(
             (&self.yuv.y, &self.yuv.u, &self.yuv.v),
             (w, h),
@@ -147,102 +144,77 @@ impl Mp4VideoWriter {
             .encode_at(&source, Timestamp::from_millis((pts * 1000.0) as u64))
             .map_err(|e| anyhow!("OpenH264 encode error: {}", e))?;
 
-        let frame_type = bitstream.frame_type();
-        let bytes = bitstream.to_vec();
-        if !bytes.is_empty() {
-            let is_keyframe = matches!(frame_type, FrameType::IDR | FrameType::I);
-            self.muxer
-                .write_video(pts, &bytes, is_keyframe)
-                .map_err(|e| anyhow!("MP4 write_video error: {}", e))?;
+        let is_keyframe = matches!(bitstream.frame_type(), FrameType::IDR | FrameType::I);
+        let frame = Mp4Frame::from_bitstream(&bitstream);
+        if !frame.data.is_empty() {
+            let muxer = match &mut self.muxer {
+                Some(muxer) => muxer,
+                none => {
+                    let (Some(file), Some(sps), Some(pps)) =
+                        (self.file.take(), frame.sps, frame.pps)
+                    else {
+                        bail!("the first frame doesn't describe the video format");
+                    };
+                    none.insert(Mp4Muxer::create(
+                        file,
+                        VideoTrack {
+                            width: self.cfg.width,
+                            height: self.cfg.height,
+                            fps: self.cfg.fps,
+                            sps,
+                            pps,
+                        },
+                        self.audio.take(),
+                        self.cfg.expected_frames,
+                    )?)
+                }
+            };
+            muxer.write_video(pts, frame.data, is_keyframe)?;
             self.last_pts = pts;
         }
         self.frame_index += 1;
         Ok(())
     }
 
-    /// Encodes interleaved stereo `f32` PCM into AAC-LC ADTS frames via pure-Rust `fdk-aac-rs`
-    /// and writes them into the MP4 audio track.
-    pub fn write_stereo_f32_audio(&mut self, pcm_stereo_f32: &[f32]) -> Result<()> {
-        let Some(sample_rate) = self.audio_sample_rate else {
-            return Ok(());
-        };
-        if pcm_stereo_f32.is_empty() {
-            return Ok(());
-        }
-
-        let mut enc = AacEncoder::builder()
-            .aot(Aot::AacLc)
-            .sample_rate(sample_rate)
-            .channel_mode(ChannelMode::Stereo)
-            .bitrate(AacBitrate::Cbr(self.audio_bitrate_bps.clamp(64_000, 320_000)))
-            .transport(Transport::Adts)
-            .build()
-            .map_err(|e| anyhow!("AAC encoder init error: {:?}", e))?;
-
-        let info = enc
-            .info()
-            .map_err(|e| anyhow!("AAC encoder info error: {:?}", e))?;
-        let frame_samples_per_ch = info.frame_length() as usize;
-        let frame_total_samples = frame_samples_per_ch * 2;
-        let mut out_buf = vec![0u8; (info.max_out_buf_bytes() as usize).max(4096)];
-
-        // Convert f32 stereo to i16 stereo
-        let mut pcm_i16: Vec<i16> = pcm_stereo_f32
-            .iter()
-            .map(|&s| (s.clamp(-1.0, 1.0) * 32767.0) as i16)
-            .collect();
-
-        // Pad final frame with zeros to a clean AAC frame boundary
-        let rem = pcm_i16.len() % frame_total_samples;
-        if rem != 0 {
-            pcm_i16.resize(pcm_i16.len() + (frame_total_samples - rem), 0);
-        }
-
-        let mut audio_frame_idx: u64 = 0;
-        let mut cursor = 0usize;
-        while cursor < pcm_i16.len() {
-            let end = (cursor + frame_total_samples).min(pcm_i16.len());
-            let r = enc
-                .encode(&pcm_i16[cursor..end], &mut out_buf)
-                .map_err(|e| anyhow!("AAC encode error: {:?}", e))?;
-            if r.out_bytes() > 0 {
-                let pts = (audio_frame_idx * frame_samples_per_ch as u64) as f64
-                    / sample_rate as f64;
-                self.muxer
-                    .write_audio(pts, &out_buf[..r.out_bytes()])
-                    .map_err(|e| anyhow!("MP4 write_audio error: {}", e))?;
-                audio_frame_idx += 1;
-            }
-            if r.in_samples() == 0 {
-                break;
-            }
-            cursor += r.in_samples();
-        }
-
-        loop {
-            match enc.flush(&mut out_buf) {
-                Ok(r) if r.out_bytes() > 0 => {
-                    let pts = (audio_frame_idx * frame_samples_per_ch as u64) as f64
-                        / sample_rate as f64;
-                    self.muxer
-                        .write_audio(pts, &out_buf[..r.out_bytes()])
-                        .map_err(|e| anyhow!("MP4 write_audio flush error: {}", e))?;
-                    audio_frame_idx += 1;
-                }
-                Ok(_) => break,
-                Err(EncoderError::EncodeEof) => break,
-                Err(e) => return Err(anyhow!("AAC flush error: {:?}", e)),
-            }
-        }
-
-        Ok(())
-    }
-
     pub fn finish(self) -> Result<()> {
         self.muxer
-            .finish_with_stats()
-            .map_err(|e| anyhow!("MP4 finalize error: {}", e))?;
-        Ok(())
+            .ok_or_else(|| anyhow!("the video has no frames"))?
+            .finish(self.cfg.title.as_deref())
+    }
+}
+
+/// An encoded frame laid out for MP4: NAL units behind their length rather than a start code,
+/// and the stream parameters kept apart.
+#[derive(Default)]
+struct Mp4Frame {
+    data: Vec<u8>,
+    sps: Option<Vec<u8>>,
+    pps: Option<Vec<u8>>,
+}
+
+impl Mp4Frame {
+    fn from_bitstream(bitstream: &EncodedBitStream) -> Self {
+        const SPS: u8 = 7;
+        const PPS: u8 = 8;
+        let mut frame = Self::default();
+        let layers = (0..bitstream.num_layers()).filter_map(|i| bitstream.layer(i));
+        for layer in layers {
+            for nal in (0..layer.nal_count()).filter_map(|i| layer.nal_unit(i)) {
+                // Start codes are zeros followed by a one.
+                let start = nal.iter().position(|&b| b != 0).map_or(nal.len(), |i| i + 1);
+                let nal = &nal[start..];
+                match nal.first().map(|b| b & 0x1f) {
+                    None => {}
+                    Some(SPS) => frame.sps = Some(nal.to_vec()),
+                    Some(PPS) => frame.pps = Some(nal.to_vec()),
+                    Some(_) => {
+                        frame.data.extend((nal.len() as u32).to_be_bytes());
+                        frame.data.extend(nal);
+                    }
+                }
+            }
+        }
+        frame
     }
 }
 
@@ -286,9 +258,8 @@ mod tests {
             height: 64,
             fps: 60,
             video_bitrate_bps: 2_000_000,
-            audio_sample_rate: None,
-            audio_bitrate_bps: 0,
             title: None,
+            expected_frames: None,
             realtime,
         }
     }
@@ -306,6 +277,42 @@ mod tests {
         w.finish().unwrap();
         let dur = crate::probe_media(file.path()).unwrap().duration_sec;
         assert!((1.8..2.3).contains(&dur), "duration {dur}");
+    }
+
+    #[test]
+    fn exports_keep_the_sound_in_sync_and_the_index_first() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let cfg = Mp4EncoderConfig {
+            title: Some("Été".into()),
+            expected_frames: Some(60),
+            ..config(false)
+        };
+        let mut w = Mp4VideoWriter::create(file.path(), cfg).unwrap();
+        // Silence, then a tone from 0.5 s up to the very end.
+        let pcm = (0..48_000u32)
+            .flat_map(|i| {
+                let tone = (i as f32 * 0.13).sin() * 0.5;
+                [if i < 24_000 { 0.0 } else { tone }; 2]
+            })
+            .collect();
+        w.set_stereo_audio(pcm, 48_000, 128_000).unwrap();
+        for _ in 0..60 {
+            w.write_rgba_frame(&[90; 64 * 64 * 4]).unwrap();
+        }
+        w.finish().unwrap();
+
+        let bytes = std::fs::read(file.path()).unwrap();
+        let find = |name: &[u8]| bytes.windows(name.len()).position(|w| w == name).unwrap();
+        assert!(find(b"moov") < find(b"mdat"));
+        find("Été".as_bytes());
+        let info = crate::probe_media(file.path()).unwrap();
+        assert!((info.duration_sec - 1.0).abs() < 0.001, "{info:?}");
+
+        let sound = crate::decode_audio_to_stereo_48k(file.path()).unwrap();
+        let start = sound.chunks(2).position(|s| s[0].abs() > 0.1).unwrap();
+        assert!(start.abs_diff(24_000) < 100, "tone starts at {start}");
+        let end = &sound[47_500 * 2..48_000 * 2];
+        assert!(end.iter().any(|s| s.abs() > 0.3), "the end is missing");
     }
 
     #[test]

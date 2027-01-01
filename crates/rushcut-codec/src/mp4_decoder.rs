@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Result};
-use mp4::{Mp4Reader, TrackType};
+use mp4::{Mp4Reader, Mp4Track, TrackType};
 use openh264::decoder::Decoder as H264Decoder;
 use openh264::formats::YUVSource;
 use std::fs::File;
@@ -23,7 +23,7 @@ pub struct DecodedRgba {
     pub rgba: Vec<u8>,
 }
 
-/// Probes MP4 or WAV/audio metadata 100% in pure Rust (zero ffprobe!).
+/// Reads the size, length and tracks of an MP4 or audio file.
 pub fn probe_media(path: &Path) -> Result<MediaProbeInfo> {
     if let Ok(file) = File::open(path) {
         if let Ok(size) = file.metadata().map(|m| m.len()) {
@@ -34,35 +34,31 @@ pub fn probe_media(path: &Path) -> Result<MediaProbeInfo> {
                 let mut fps = 30.0f32;
                 let mut has_video = false;
                 let mut has_audio = false;
-                let mut duration_sec = mp4.duration().as_secs_f64();
+                let mut longest_track = 0.0f64;
 
                 for track in mp4.tracks().values() {
-                    if let Ok(tt) = track.track_type() {
-                        match tt {
-                            TrackType::Video => {
-                                has_video = true;
-                                width = track.width() as u32;
-                                height = track.height() as u32;
-                                let td = track.duration().as_secs_f64();
-                                if td > duration_sec {
-                                    duration_sec = td;
-                                }
-                                let count = track.sample_count();
-                                if td > 0.01 && count > 0 {
-                                    fps = (count as f64 / td) as f32;
-                                }
+                    let td = track.duration().as_secs_f64();
+                    match track.track_type() {
+                        Ok(TrackType::Video) => {
+                            has_video = true;
+                            width = track.width() as u32;
+                            height = track.height() as u32;
+                            let count = track.sample_count();
+                            if td > 0.01 && count > 0 {
+                                fps = (count as f64 / td) as f32;
                             }
-                            TrackType::Audio => {
-                                has_audio = true;
-                                let td = track.duration().as_secs_f64();
-                                if td > duration_sec {
-                                    duration_sec = td;
-                                }
-                            }
-                            _ => {}
                         }
+                        Ok(TrackType::Audio) => has_audio = true,
+                        _ => continue,
                     }
+                    longest_track = longest_track.max(td);
                 }
+                // Tracks can hold silence that isn't played, so they only count when the file
+                // doesn't say how long it is.
+                let duration_sec = match mp4.duration().as_secs_f64() {
+                    0.0 => longest_track,
+                    total => total,
+                };
 
                 return Ok(MediaProbeInfo {
                     duration_sec: duration_sec.max(0.1),
@@ -129,7 +125,7 @@ impl Mp4VideoStream {
         let mut reader = Mp4Reader::read_header(BufReader::new(file), size)
             .map_err(|e| anyhow!("MP4 header read failed: {}", e))?;
 
-        let (track_id, sample_count, timescale, sps_pps_annex_b) = {
+        let (track_id, sample_count, timescale, sps_pps_annex_b, mut sample_index) = {
             let track = reader
                 .tracks()
                 .values()
@@ -150,14 +146,16 @@ impl Mp4VideoStream {
                 track.sample_count(),
                 track.timescale().max(1),
                 header,
+                index_samples(track),
             )
         };
 
-        // Pre-index sample timestamps & sync flags once so subsequent seeks are instant!
-        let mut sample_index = Vec::with_capacity(sample_count as usize);
-        for sid in 1..=sample_count {
-            if let Ok(Some(s)) = reader.read_sample(track_id, sid) {
-                sample_index.push((sid, s.start_time, s.is_sync));
+        // Fragmented files spread that list over the whole file.
+        if sample_index.is_empty() {
+            for sid in 1..=sample_count {
+                if let Ok(Some(s)) = reader.read_sample(track_id, sid) {
+                    sample_index.push((sid, s.start_time, s.is_sync));
+                }
             }
         }
 
@@ -265,6 +263,29 @@ impl Mp4VideoStream {
         }
         Ok(())
     }
+}
+
+/// Lists `(sample_id, start_time, is_sync)` from the file's index, without reading the video.
+/// Empty for fragmented files.
+fn index_samples(track: &Mp4Track) -> Vec<(u32, u64, bool)> {
+    let table = &track.trak.mdia.minf.stbl;
+    // No list of keyframes means that every frame is one.
+    let keyframes = table.stss.as_ref().map(|s| s.entries.as_slice());
+    let mut next_keyframe = 0;
+    let mut samples = Vec::with_capacity(track.sample_count() as usize);
+    let mut start = 0u64;
+    let durations = table
+        .stts
+        .entries
+        .iter()
+        .flat_map(|e| std::iter::repeat(e.sample_delta).take(e.sample_count as usize));
+    for (id, duration) in (1..=track.sample_count()).zip(durations) {
+        let is_sync = keyframes.map_or(true, |k| k.get(next_keyframe) == Some(&id));
+        next_keyframe += is_sync as usize;
+        samples.push((id, start, is_sync));
+        start += duration as u64;
+    }
+    samples
 }
 
 /// Convenience one-shot frame extractor scaled to `(target_w, target_h)`.

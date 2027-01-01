@@ -35,15 +35,15 @@ Run the tests with `cargo test --workspace`. Set `RUSHCUT_SCREENSHOTS=<folder>` 
 
 - **`crates/rushcut-core`** — Pure Rust NLE domain model: projects, multi-track timeline (video rushes, system audio, mic, voiceover, music), razor cut & ripple delete, Cap-style smooth zoom engine (`ZoomSegment`, easing curves, click-based Auto-Zoom), canvas beautifier, YouTube presets.
 - **`crates/rushcut-codec`** — **embedded media codec and container engine (no FFmpeg)**:
-  - **H.264 encode & decode**: Cisco's `openh264` (C++), built into the exe (`UsageType::ScreenContentRealTime` for exports). With the cryptography behind HTTPS (`ring`, `aws-lc`), it is the only part that isn't Rust.
-  - **AAC-LC audio encoding**: `fdk-aac-rs` (pure Rust port of Fraunhofer FDK AAC).
-  - **Fast-start MP4 muxing**: `muxide` (`moov` before `mdat` for instant YouTube & web playback).
-  - **MP4 demuxing & universal audio decoding**: `mp4` + `symphonia` (WAV, MP3, AAC, M4A, MP4, FLAC, OGG).
+  - **H.264 encode & decode**: Cisco's `openh264` (C++), built into the exe (`UsageType::ScreenContentRealTime` for exports). Along with the AAC encoder and the cryptography behind HTTPS (`ring`, `aws-lc`), it is the only part that isn't Rust.
+  - **AAC-LC audio encoding**: `fdk-aac` (Fraunhofer's encoder, C++).
+  - **MP4 writing**: `mp4`. Recordings go straight to disk; exports can start playing before they are fully downloaded.
+  - **MP4 reading & universal audio decoding**: `mp4` + `symphonia` (WAV, MP3, AAC, M4A, MP4, FLAC, OGG).
 - **`crates/rushcut-capture`** — Native Windows capture engine:
   - Monitor & single-app window enumeration (`EnumDisplayMonitors`, `EnumWindows`, DWM cloak filtering).
   - Zero-reallocation screen & window frame capture (`BitBlt` / `PrintWindow PW_RENDERFULLCONTENT`) + cursor/click telemetry for Auto-Zoom.
   - Dual-stream WASAPI audio recording via `cpal` (System Audio Loopback + Microphone) with live RMS level meters.
-- **`crates/rushcut-render`** — High-speed `rayon`-parallelized Cap-style frame compositor, 48 kHz stereo multi-track audio mixer with automatic voiceover ducking, and pure-Rust YouTube MP4 export pipeline.
+- **`crates/rushcut-render`** — High-speed `rayon`-parallelized Cap-style frame compositor, 48 kHz stereo multi-track audio mixer with automatic voiceover ducking, and YouTube MP4 export pipeline.
 - **`crates/rushcut-youtube`** — Google OAuth 2.0 PKCE loopback auth + YouTube Data API v3 chunked resumable uploader.
 - **`crates/rushcut-app`** — Native `egui` + `wgpu` Studio UI (Recorder, Multi-Track Editor, Live Voiceover, Export & YouTube).
 

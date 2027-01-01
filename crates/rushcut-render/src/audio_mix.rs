@@ -9,7 +9,7 @@ use uuid::Uuid;
 pub const MASTER_SAMPLE_RATE: u32 = 48_000;
 
 /// Mixes all timeline audio tracks (Video clip audio + System Audio + Mic + Voiceover + Music)
-/// into interleaved stereo f32 at 48 kHz using 100% pure Rust decoders (hound + Symphonia),
+/// into interleaved stereo f32 at 48 kHz using (hound + Symphonia),
 /// including automatic voiceover ducking and soft limiting.
 pub fn mix_timeline_to_pcm(project: &Project) -> Result<Vec<f32>> {
     let total_sec = project.timeline.total_duration_sec();
