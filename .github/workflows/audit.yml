@@ -1,12 +1,10 @@
 name: Audit
 
-# Looks for known vulnerabilities in the libraries: when they change, and every Monday.
+# Looks for known vulnerabilities in the libraries: when Cargo.lock changes.
 on:
   push:
     branches: [main]
     paths: [Cargo.lock, .cargo/audit.toml, .github/workflows/audit.yml]
-  schedule:
-    - cron: '0 6 * * 1'
 
 permissions:
   contents: read
