@@ -1,39 +1,61 @@
-use crate::app::{RushCutApp, SelectedItem, TimelineDrag};
+use crate::app::{RushCutApp, SelectedItem, SidePanelTab, TimelineDrag};
+use crate::shortcuts::Action;
 use crate::theme;
+use crate::waveform::PEAKS_PER_SEC;
 use egui::{
     Color32, CornerRadius, CursorIcon, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke,
     Vec2,
 };
-use rushcut_core::{evaluate_zoom, AudioTrackKind, CanvasStyle, ZoomEasing};
+use rushcut_core::{
+    evaluate_zoom, AssetKind, AudioTrackKind, BackgroundStyle, ZoomEasing,
+};
+use rushcut_render::video_rect;
 
 const EDGE_GRAB_PX: f32 = 8.0;
 const SNAP_PX: f32 = 9.0;
+const LABEL_W: f32 = 112.0;
+const MIN_PPS: f32 = 4.0;
+const MAX_PPS: f32 = 240.0;
+/// Shortest clip a trim can leave.
+const MIN_CLIP_SEC: f64 = 0.15;
 
 pub fn show(ctx: &egui::Context, app: &mut RushCutApp) {
-    // Right Inspector Panel (Zoom, Canvas Beautifier, Clip & Audio Properties)
     egui::SidePanel::right("editor_inspector")
-        .exact_width(316.0)
+        .exact_width(300.0)
+        .resizable(false)
         .frame(
             egui::Frame::new()
                 .fill(theme::BG_PANEL)
-                .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
                 .inner_margin(Margin::symmetric(12, 10)),
         )
         .show(ctx, |ui| {
-            ScrollArea::vertical().show(ui, |ui| {
-                show_inspector(ui, app);
+            ui.columns(2, |cols| {
+                for (col, (tab, label)) in cols.iter_mut().zip([
+                    (SidePanelTab::Inspector, "Inspector"),
+                    (SidePanelTab::Media, "Media"),
+                ]) {
+                    if theme::tab_button(col, label, app.side_tab == tab).clicked() {
+                        app.side_tab = tab;
+                    }
+                }
             });
+            ui.add_space(6.0);
+            ScrollArea::vertical()
+                .auto_shrink(false)
+                .show(ui, |ui| match app.side_tab {
+                    SidePanelTab::Inspector => show_inspector(ui, app),
+                    SidePanelTab::Media => show_media(ui, app),
+                });
         });
 
     // Bottom Multi-Track Interactive Timeline Panel
     egui::TopBottomPanel::bottom("editor_timeline")
         .resizable(true)
-        .default_height(310.0)
+        .default_height(336.0)
         .min_height(230.0)
         .frame(
             egui::Frame::new()
                 .fill(theme::BG_PANEL)
-                .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
                 .inner_margin(Margin::symmetric(10, 8)),
         )
         .show(ctx, |ui| {
@@ -56,10 +78,9 @@ fn show_preview_viewport(ui: &mut egui::Ui, app: &mut RushCutApp) {
     let total_avail = ui.available_size();
     let transport_h = 46.0;
     let preview_avail_h = (total_avail.y - transport_h - 12.0).max(160.0);
-    let aspect = 16.0 / 9.0;
-    let w = (total_avail.x - 16.0)
-        .min(preview_avail_h * aspect)
-        .max(240.0);
+    let (canvas_w, canvas_h) = app.preview_size();
+    let aspect = canvas_w as f32 / canvas_h as f32;
+    let w = (total_avail.x - 16.0).min(preview_avail_h * aspect);
     let h = w / aspect;
 
     // 1. Centered Preview Canvas
@@ -81,20 +102,30 @@ fn show_preview_viewport(ui: &mut egui::Ui, app: &mut RushCutApp) {
                 Color32::WHITE,
             );
         } else {
-            painter.text(
-                rect.center() - Vec2::new(0.0, 10.0),
-                egui::Align2::CENTER_CENTER,
-                "No video frame at playhead",
+            let message = match &app.preview_error {
+                Some(e) => e.clone(),
+                None if app.preview_has_source => "Loading…".into(),
+                None => "Nothing at the playhead".into(),
+            };
+            let mut job = egui::text::LayoutJob::simple(
+                message,
                 egui::FontId::proportional(16.0),
                 theme::TEXT_SECONDARY,
+                rect.width() - 40.0,
             );
-            painter.text(
-                rect.center() + Vec2::new(0.0, 14.0),
-                egui::Align2::CENTER_CENTER,
-                "Record a rush or drag a video clip onto the timeline below",
-                egui::FontId::proportional(12.5),
-                theme::TEXT_MUTED,
-            );
+            job.halign = egui::Align::Center;
+            let galley = ui.fonts(|f| f.layout_job(job));
+            let pos = rect.center() - Vec2::new(0.0, galley.size().y);
+            painter.galley(pos, galley, theme::TEXT_SECONDARY);
+            if app.project.timeline.video_clips.is_empty() {
+                painter.text(
+                    rect.center() + Vec2::new(0.0, 14.0),
+                    egui::Align2::CENTER_CENTER,
+                    "Record a clip, or drop a video file here",
+                    egui::FontId::proportional(13.0),
+                    theme::TEXT_MUTED,
+                );
+            }
         }
 
         painter.rect_stroke(
@@ -104,7 +135,26 @@ fn show_preview_viewport(ui: &mut egui::Ui, app: &mut RushCutApp) {
             egui::StrokeKind::Inside,
         );
 
-        // Click on preview to aim selected Zoom segment!
+        // Click or drag on the preview to aim the selected zoom. Positions are mapped through
+        // the canvas padding and the current zoom, so the marker sits on the actual pixel.
+        let viewport = evaluate_zoom(&app.project.timeline.zoom_segments, app.playhead_sec);
+        let (src_w, src_h) = app
+            .project
+            .timeline
+            .video_at(app.playhead_sec)
+            .and_then(|(c, _)| app.project.asset(c.asset_id))
+            .map_or((1920, 1080), |a| (a.width, a.height));
+        let (vx, vy, vw, vh) = video_rect(canvas_w, canvas_h, src_w, src_h, &app.project.canvas);
+        let to_screen = rect.width() / canvas_w as f32;
+        let video = Rect::from_min_size(
+            rect.min + Vec2::new(vx, vy) * to_screen,
+            Vec2::new(vw, vh) * to_screen,
+        );
+        let (cx, cy, cw, ch) = viewport.crop_rect(src_w, src_h);
+        let crop = Rect::from_min_size(
+            Pos2::new(cx / src_w as f32, cy / src_h as f32),
+            Vec2::new(cw / src_w as f32, ch / src_h as f32),
+        );
         if let SelectedItem::Zoom(zoom_id) = app.selected {
             if let Some(seg) = app
                 .project
@@ -116,32 +166,30 @@ fn show_preview_viewport(ui: &mut egui::Ui, app: &mut RushCutApp) {
                 if response.hovered() {
                     ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
                 }
-                if response.clicked() {
-                    if let Some(pos) = response.interact_pointer_pos() {
-                        seg.target_x = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
-                        seg.target_y = ((pos.y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
-                        app.preview_dirty = true;
-                    }
+                if let Some(pos) = response
+                    .interact_pointer_pos()
+                    .filter(|_| response.clicked())
+                {
+                    let u = (pos - video.min) / video.size();
+                    seg.target_x = (crop.min.x + u.x * crop.width()).clamp(0.0, 1.0);
+                    seg.target_y = (crop.min.y + u.y * crop.height()).clamp(0.0, 1.0);
+                    app.preview_dirty = true;
                 }
-                let fx = rect.min.x + seg.target_x * rect.width();
-                let fy = rect.min.y + seg.target_y * rect.height();
+                let target = Vec2::new(seg.target_x, seg.target_y);
+                let marker =
+                    video.min + (target - crop.min.to_vec2()) / crop.size() * video.size();
                 painter.circle_filled(
-                    Pos2::new(fx, fy),
+                    marker,
                     18.0,
                     Color32::from_rgba_unmultiplied(139, 92, 246, 38),
                 );
-                painter.circle_stroke(
-                    Pos2::new(fx, fy),
-                    15.0,
-                    Stroke::new(2.0_f32, theme::ACCENT_PURPLE),
-                );
-                painter.circle_filled(Pos2::new(fx, fy), 3.0, Color32::WHITE);
+                painter.circle_stroke(marker, 15.0, Stroke::new(2.0_f32, theme::ACCENT_PURPLE));
+                painter.circle_filled(marker, 3.0, Color32::WHITE);
             }
         }
 
         // Live zoom badge
-        let vp = evaluate_zoom(&app.project.timeline.zoom_segments, app.playhead_sec);
-        if vp.scale > 1.01 {
+        if viewport.scale > 1.01 {
             let badge_rect =
                 Rect::from_min_size(rect.min + Vec2::new(12.0, 12.0), Vec2::new(88.0, 24.0));
             painter.rect_filled(
@@ -152,7 +200,7 @@ fn show_preview_viewport(ui: &mut egui::Ui, app: &mut RushCutApp) {
             painter.text(
                 badge_rect.center(),
                 egui::Align2::CENTER_CENTER,
-                format!("ZOOM {:.2}x", vp.scale),
+                format!("Zoom {:.2}×", viewport.scale),
                 egui::FontId::monospace(11.5),
                 Color32::WHITE,
             );
@@ -160,163 +208,157 @@ fn show_preview_viewport(ui: &mut egui::Ui, app: &mut RushCutApp) {
 
         ui.add_space(10.0);
 
-        // 2. Sleek Centered Transport & Studio Action Bar
-        egui::Frame::new()
-            .fill(theme::BG_PANEL)
-            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(12, 6))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.button("⏮").on_hover_text("Jump to start").clicked() {
-                        app.stop_playback();
-                        app.playhead_sec = 0.0;
-                        app.preview_dirty = true;
-                    }
+        transport(ui, app);
+    });
+}
 
-                    let play_text = if app.is_playing { "⏸ Pause" } else { "▶ Play" };
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(play_text).strong().color(Color32::WHITE),
-                            )
-                            .fill(theme::ACCENT_INDIGO)
-                            .corner_radius(CornerRadius::same(7)),
-                        )
-                        .clicked()
-                    {
-                        app.toggle_playback();
-                    }
+fn transport(ui: &mut egui::Ui, app: &mut RushCutApp) {
+    let width = 270.0;
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, 36.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            if ui
+                .add(egui::Button::new(RichText::new("⏮").size(18.0)).frame(false))
+                .on_hover_text(app.settings.shortcuts.hint("Go to start", Action::GoToStart))
+                .clicked()
+            {
+                app.seek(0.0);
+            }
+            let play = if app.is_playing { "⏸  Pause" } else { "▶  Play" };
+            if ui
+                .add(
+                    theme::filled_button(play, theme::ACCENT_INDIGO)
+                        .min_size(Vec2::new(92.0, 32.0)),
+                )
+                .on_hover_text(app.settings.shortcuts.hint("Play or pause", Action::PlayPause))
+                .clicked()
+            {
+                app.toggle_playback();
+            }
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(format!(
+                    "{} / {}",
+                    fmt_time(app.playhead_sec),
+                    fmt_time(app.project.timeline.total_duration_sec())
+                ))
+                .monospace()
+                .size(13.0),
+            );
+        },
+    );
+}
 
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "{}  /  {}",
-                            fmt_time(app.playhead_sec),
-                            fmt_time(app.project.timeline.total_duration_sec())
-                        ))
-                        .monospace()
-                        .size(12.5)
-                        .color(theme::TEXT_PRIMARY),
-                    );
+fn timeline_toolbar(ui: &mut egui::Ui, app: &mut RushCutApp) {
+    ui.horizontal(|ui| {
+        ui.menu_button("+ Add", |ui| {
+            ui.set_min_width(170.0);
+            if ui.button("Video…").clicked() {
+                ui.close_menu();
+                app.import_video_dialog();
+            }
+            if ui.button("Voiceover or audio…").clicked() {
+                ui.close_menu();
+                app.import_audio_overlay_dialog(AudioTrackKind::Voiceover);
+            }
+            if ui.button("Music or effects…").clicked() {
+                ui.close_menu();
+                app.import_audio_overlay_dialog(AudioTrackKind::Music);
+            }
+        });
+        ui.separator();
+        if ui
+            .button("Split")
+            .on_hover_text(app.settings.shortcuts.hint("Cut the clips at the playhead", Action::Split))
+            .clicked()
+        {
+            app.split_at_playhead();
+        }
+        if ui
+            .add_enabled(app.selected != SelectedItem::None, egui::Button::new("Delete"))
+            .on_hover_text(app.settings.shortcuts.hint("Delete the selection", Action::Delete))
+            .clicked()
+        {
+            app.delete_selected();
+        }
+        ui.separator();
+        if ui
+            .button("Zoom in")
+            .on_hover_text(app.settings.shortcuts.hint("Add a smooth zoom at the playhead", Action::AddZoom))
+            .clicked()
+        {
+            app.add_zoom_at_playhead();
+        }
+        if ui
+            .button("Auto zoom")
+            .on_hover_text(app.settings.shortcuts.hint("Create zooms from your recorded mouse clicks", Action::AutoZoom))
+            .clicked()
+        {
+            app.auto_generate_zooms();
+        }
+        ui.separator();
+        let recording = app.voiceover_recorder.is_some();
+        let button = if recording {
+            theme::filled_button("■ Stop voiceover", theme::ACCENT_RECORD)
+        } else {
+            egui::Button::new("Record voiceover")
+        };
+        if ui
+            .add(button)
+            .on_hover_text(app.settings.shortcuts.hint("Record your microphone while the video plays", Action::Voiceover))
+            .clicked()
+        {
+            app.toggle_live_voiceover();
+        }
+        if recording {
+            theme::vu_meter(ui, app.voiceover_meter.get(), theme::ACCENT_ROSE, 56.0);
+        }
 
-                    ui.separator();
-
-                    if ui
-                        .button("✂ Split (S)")
-                        .on_hover_text("Cut video & audio at playhead")
-                        .clicked()
-                    {
-                        if app.project.timeline.split_at(app.playhead_sec, true) {
-                            app.preview_dirty = true;
-                        }
-                    }
-
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("🔍 + Zoom").color(Color32::WHITE),
-                            )
-                            .fill(Color32::from_rgb(109, 64, 212)),
-                        )
-                        .on_hover_text("Add Cap-style smooth zoom at playhead (Z)")
-                        .clicked()
-                    {
-                        app.add_zoom_at_playhead();
-                    }
-
-                    if ui
-                        .button("✨ Auto-Zoom")
-                        .on_hover_text("Generate smooth zooms from your mouse clicks")
-                        .clicked()
-                    {
-                        app.auto_generate_zooms();
-                    }
-
-                    ui.separator();
-
-                    if ui
-                        .button("🎵 + Audio")
-                        .on_hover_text("Import WAV/MP3 narration or audio over video")
-                        .clicked()
-                    {
-                        app.import_audio_overlay_dialog(AudioTrackKind::Voiceover);
-                    }
-
-                    let vo_rec = app.voiceover_recorder.is_some();
-                    let vo_btn = egui::Button::new(
-                        RichText::new(if vo_rec { "■ Stop VO" } else { "🎙 Voiceover" })
-                            .color(Color32::WHITE),
-                    )
-                    .fill(if vo_rec {
-                        theme::ACCENT_RECORD
-                    } else {
-                        theme::BG_ELEVATED
-                    });
-                    if ui
-                        .add(vo_btn)
-                        .on_hover_text("Record live microphone voiceover over your video")
-                        .clicked()
-                    {
-                        app.toggle_live_voiceover();
-                    }
-
-                    if vo_rec {
-                        theme::vu_meter(ui, app.voiceover_meter.get(), theme::ACCENT_ROSE, 56.0);
-                    }
-                });
-            });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .button("Fit")
+                .on_hover_text("Show the whole timeline")
+                .clicked()
+            {
+                let dur = app.project.timeline.total_duration_sec().max(1.0) as f32;
+                let lanes_w = ui.ctx().screen_rect().width() - 300.0 - LABEL_W - 60.0;
+                app.timeline_px_per_sec = (lanes_w / dur).clamp(MIN_PPS, MAX_PPS);
+            }
+            ui.spacing_mut().slider_width = 90.0;
+            ui.add(
+                egui::Slider::new(&mut app.timeline_px_per_sec, MIN_PPS..=MAX_PPS)
+                    .logarithmic(true)
+                    .show_value(false),
+            )
+            .on_hover_text("Timeline scale (Ctrl + scroll)");
+            ui.toggle_value(&mut app.snap_enabled, "Snap")
+                .on_hover_text("Snap clips to the playhead and other clips");
+        });
     });
 }
 
 fn show_timeline(ui: &mut egui::Ui, app: &mut RushCutApp) {
-    // Timeline Header Toolbar
-    ui.horizontal(|ui| {
-        theme::section_label(ui, "Timeline");
-        ui.add_space(6.0);
-
-        ui.toggle_value(&mut app.snap_enabled, "🧲 Snap")
-            .on_hover_text("Magnetic snap clips to playhead and other clip edges");
-
-        ui.add(
-            egui::Slider::new(&mut app.timeline_px_per_sec, 24.0..=200.0)
-                .show_value(false)
-                .text("Zoom"),
-        );
-
-        ui.separator();
-        if ui.small_button("＋ Video Rush").clicked() {
-            app.import_video_dialog();
-        }
-        if ui.small_button("＋ Voiceover / Audio").clicked() {
-            app.import_audio_overlay_dialog(AudioTrackKind::Voiceover);
-        }
-        if ui.small_button("＋ Music / SFX").clicked() {
-            app.import_audio_overlay_dialog(AudioTrackKind::Music);
-        }
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                RichText::new("Drag clips to move • Drag edges to trim • Space Play • S Split • Z Zoom • Del Delete")
-                    .size(11.0)
-                    .color(theme::TEXT_MUTED),
-            );
-        });
-    });
+    timeline_toolbar(ui, app);
     ui.add_space(4.0);
 
+    if ui.rect_contains_pointer(ui.available_rect_before_wrap()) {
+        let zoom = ui.input(|i| i.zoom_delta());
+        app.timeline_px_per_sec = (app.timeline_px_per_sec * zoom).clamp(MIN_PPS, MAX_PPS);
+    }
     let total_dur = app.project.timeline.total_duration_sec().max(18.0) + 8.0;
     let pps = app.timeline_px_per_sec;
-    let label_col_w = 132.0;
+    let label_col_w = LABEL_W;
     let tracks_width = (total_dur as f32 * pps).max(ui.available_width() - label_col_w - 20.0);
+    let ruler_end = (tracks_width / pps) as f64;
 
     let track_defs: &[(&str, Color32, f32)] = &[
-        ("🔍 Zooms", theme::ACCENT_PURPLE, 30.0),
-        ("🎬 Video Rushes", theme::ACCENT_INDIGO, 48.0),
-        ("🔊 System Audio", theme::ACCENT_EMERALD, 36.0),
-        ("🎤 Microphone", theme::ACCENT_AMBER, 36.0),
-        ("🎙 Voiceover", theme::ACCENT_ROSE, 36.0),
-        ("🎵 Music / SFX", theme::ACCENT_CYAN, 32.0),
+        ("Zooms", theme::ACCENT_PURPLE, 30.0),
+        ("Video", theme::ACCENT_INDIGO, 48.0),
+        ("Computer", theme::ACCENT_EMERALD, 36.0),
+        ("Microphone", theme::ACCENT_AMBER, 36.0),
+        ("Voiceover", theme::ACCENT_ROSE, 36.0),
+        ("Music", theme::ACCENT_CYAN, 32.0),
     ];
     let ruler_h = 26.0;
     let lane_gap = 4.0;
@@ -337,21 +379,21 @@ fn show_timeline(ui: &mut egui::Ui, app: &mut RushCutApp) {
 
         let origin_x = rect.min.x + label_col_w;
         let origin_y = rect.min.y;
+        let pinned_x = ui.clip_rect().min.x.max(rect.min.x);
+        let lanes_left = pinned_x + label_col_w;
 
         // 1. Time Ruler
         let ruler_rect =
             Rect::from_min_size(Pos2::new(origin_x, origin_y), Vec2::new(tracks_width, ruler_h));
         painter.rect_filled(ruler_rect, CornerRadius::same(4), theme::BG_CARD);
 
-        let step_sec = if pps > 110.0 {
-            1.0
-        } else if pps > 45.0 {
-            2.0
-        } else {
-            5.0
-        };
+        // Smallest round step that leaves room for the labels.
+        let step_sec = [1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0]
+            .into_iter()
+            .find(|s| *s as f32 * pps >= 64.0)
+            .unwrap_or(300.0);
         let mut t = 0.0;
-        while t <= total_dur {
+        while t <= ruler_end {
             let x = origin_x + (t as f32) * pps;
             // Subtle vertical gridline through tracks
             painter.line_segment(
@@ -379,27 +421,8 @@ fn show_timeline(ui: &mut egui::Ui, app: &mut RushCutApp) {
         // 2. Compute & Draw Track Lanes + Headers
         let mut lane_ys = Vec::with_capacity(track_defs.len());
         let mut cur_y = origin_y + ruler_h + lane_gap;
-        for (idx, (name, accent, h)) in track_defs.iter().enumerate() {
+        for (idx, (_, _, h)) in track_defs.iter().enumerate() {
             lane_ys.push((cur_y, *h));
-
-            let hdr = Rect::from_min_size(
-                Pos2::new(rect.min.x + 2.0, cur_y),
-                Vec2::new(label_col_w - 8.0, *h),
-            );
-            painter.rect_filled(hdr, CornerRadius::same(6), theme::BG_CARD);
-            // Accent pill on left of track header
-            let pill = Rect::from_min_size(
-                Pos2::new(hdr.min.x + 2.0, hdr.min.y + 6.0),
-                Vec2::new(3.0, hdr.height() - 12.0),
-            );
-            painter.rect_filled(pill, CornerRadius::same(2), *accent);
-            painter.text(
-                hdr.left_center() + Vec2::new(10.0, 0.0),
-                egui::Align2::LEFT_CENTER,
-                *name,
-                egui::FontId::proportional(11.5),
-                theme::TEXT_SECONDARY,
-            );
 
             let lane =
                 Rect::from_min_size(Pos2::new(origin_x, cur_y), Vec2::new(tracks_width, *h));
@@ -423,7 +446,10 @@ fn show_timeline(ui: &mut egui::Ui, app: &mut RushCutApp) {
 
         // Hit-test helper for all clips & zoom segments
         if let Some(hp) = hover_pos {
-            if rect.contains(hp) && app.timeline_drag.is_none() {
+            if rect.contains(hp)
+                && hp.x >= lanes_left
+                && ui.clip_rect().contains(hp)
+                && app.timeline_drag.is_none() {
                 if let Some(hit) = hit_test_timeline(app, hp, origin_x, pps, &lane_ys) {
                     let icon = match hit {
                         TimelineHit::ZoomLeft(_)
@@ -442,7 +468,7 @@ fn show_timeline(ui: &mut egui::Ui, app: &mut RushCutApp) {
         // Begin drag or click-select
         if (drag_started || clicked) && press_pos.is_some() {
             let p = press_pos.unwrap();
-            if p.x >= origin_x {
+            if p.x >= lanes_left {
                 if p.y <= origin_y + ruler_h {
                     // Ruler scrub
                     let new_t = ((p.x - origin_x) / pps).max(0.0) as f64;
@@ -455,6 +481,7 @@ fn show_timeline(ui: &mut egui::Ui, app: &mut RushCutApp) {
                         app.timeline_drag = Some(TimelineDrag::ScrubPlayhead);
                     }
                 } else if let Some(hit) = hit_test_timeline(app, p, origin_x, pps, &lane_ys) {
+                    app.side_tab = SidePanelTab::Inspector;
                     match hit {
                         TimelineHit::VideoBody(id) => {
                             app.selected = SelectedItem::VideoClip(id);
@@ -591,7 +618,8 @@ fn show_timeline(ui: &mut egui::Ui, app: &mut RushCutApp) {
                         }
                     }
                 } else {
-                    // Empty track click -> move playhead
+                    // Empty track click: move the playhead and clear the selection
+                    app.selected = SelectedItem::None;
                     let new_t = ((p.x - origin_x) / pps).max(0.0) as f64;
                     app.playhead_sec = new_t.min(total_dur);
                     app.preview_dirty = true;
@@ -647,13 +675,17 @@ fn show_timeline(ui: &mut egui::Ui, app: &mut RushCutApp) {
                         grab_x,
                     } => {
                         let dt = ((p.x - grab_x) / pps) as f64;
-                        let clamped_dt = dt.clamp(-orig_in, orig_dur - 0.15);
                         if let Some(c) =
                             app.project.timeline.video_clips.iter_mut().find(|c| c.id == id)
                         {
-                            c.timeline_start_sec = (orig_start + clamped_dt).max(0.0);
-                            c.source_in_sec = (orig_in + clamped_dt).max(0.0);
-                            c.duration_sec = (orig_dur - clamped_dt).max(0.15);
+                            let speed = c.speed.max(0.1) as f64;
+                            let dt = dt
+                                .min(orig_dur - MIN_CLIP_SEC)
+                                .max(-orig_in / speed)
+                                .max(-orig_start);
+                            c.timeline_start_sec = orig_start + dt;
+                            c.source_in_sec = (orig_in + dt * speed).max(0.0);
+                            c.duration_sec = orig_dur - dt;
                             app.preview_dirty = true;
                         }
                     }
@@ -663,10 +695,15 @@ fn show_timeline(ui: &mut egui::Ui, app: &mut RushCutApp) {
                         grab_x,
                     } => {
                         let dt = ((p.x - grab_x) / pps) as f64;
+                        let clips = &app.project.timeline.video_clips;
+                        let longest = clips
+                            .iter()
+                            .find(|c| c.id == id)
+                            .map_or(f64::MAX, |c| app.project.max_video_duration(c));
                         if let Some(c) =
                             app.project.timeline.video_clips.iter_mut().find(|c| c.id == id)
                         {
-                            c.duration_sec = (orig_dur + dt).max(0.15);
+                            c.duration_sec = (orig_dur + dt).min(longest).max(MIN_CLIP_SEC);
                             app.preview_dirty = true;
                         }
                     }
@@ -700,13 +737,16 @@ fn show_timeline(ui: &mut egui::Ui, app: &mut RushCutApp) {
                         grab_x,
                     } => {
                         let dt = ((p.x - grab_x) / pps) as f64;
-                        let clamped_dt = dt.clamp(-orig_in, orig_dur - 0.15);
+                        let dt = dt
+                            .min(orig_dur - MIN_CLIP_SEC)
+                            .max(-orig_in)
+                            .max(-orig_start);
                         if let Some(c) =
                             app.project.timeline.audio_clips.iter_mut().find(|c| c.id == id)
                         {
-                            c.timeline_start_sec = (orig_start + clamped_dt).max(0.0);
-                            c.source_in_sec = (orig_in + clamped_dt).max(0.0);
-                            c.duration_sec = (orig_dur - clamped_dt).max(0.15);
+                            c.timeline_start_sec = orig_start + dt;
+                            c.source_in_sec = (orig_in + dt).max(0.0);
+                            c.duration_sec = orig_dur - dt;
                         }
                     }
                     TimelineDrag::TrimAudioRight {
@@ -715,10 +755,15 @@ fn show_timeline(ui: &mut egui::Ui, app: &mut RushCutApp) {
                         grab_x,
                     } => {
                         let dt = ((p.x - grab_x) / pps) as f64;
+                        let clips = &app.project.timeline.audio_clips;
+                        let longest = clips
+                            .iter()
+                            .find(|c| c.id == id)
+                            .map_or(f64::MAX, |c| app.project.max_audio_duration(c));
                         if let Some(c) =
                             app.project.timeline.audio_clips.iter_mut().find(|c| c.id == id)
                         {
-                            c.duration_sec = (orig_dur + dt).max(0.15);
+                            c.duration_sec = (orig_dur + dt).min(longest).max(MIN_CLIP_SEC);
                         }
                     }
                     TimelineDrag::MoveZoom {
@@ -791,9 +836,8 @@ fn show_timeline(ui: &mut egui::Ui, app: &mut RushCutApp) {
                 Color32::from_rgb(56, 36, 108),
                 theme::ACCENT_PURPLE,
                 is_sel,
-                &format!("🔍 {:.1}x", seg.scale),
-                false,
-                seg.id.as_u128() as u64,
+                &format!("Zoom {:.2}×", seg.scale),
+                None,
             );
         }
 
@@ -811,12 +855,11 @@ fn show_timeline(ui: &mut egui::Ui, app: &mut RushCutApp) {
                 theme::ACCENT_INDIGO,
                 is_sel,
                 &format!("{}  •  {:.1}s", clip.name, clip.duration_sec),
-                false,
-                clip.id.as_u128() as u64,
+                None,
             );
         }
 
-        // 5. Draw Audio Clips (lanes 2..=5) with subtle waveform bars!
+        // 5. Draw Audio Clips (lanes 2..=5) with their waveform
         for clip in &app.project.timeline.audio_clips {
             let lane_idx = 2 + clip.track.track_index();
             let (ay, ah) = lane_ys[lane_idx];
@@ -825,6 +868,11 @@ fn show_timeline(ui: &mut egui::Ui, app: &mut RushCutApp) {
             let r = Rect::from_min_size(Pos2::new(x0, ay + 2.0), Vec2::new(w, ah - 4.0));
             let is_sel = app.selected == SelectedItem::AudioClip(clip.id);
 
+            let peaks = app
+                .project
+                .asset(clip.asset_id)
+                .and_then(|a| app.waveforms.get(a.id, &a.path));
+
             let (fill, accent) = match clip.track {
                 AudioTrackKind::SystemAudio => (Color32::from_rgb(16, 56, 48), theme::ACCENT_EMERALD),
                 AudioTrackKind::Microphone => (Color32::from_rgb(66, 45, 16), theme::ACCENT_AMBER),
@@ -832,7 +880,7 @@ fn show_timeline(ui: &mut egui::Ui, app: &mut RushCutApp) {
                 AudioTrackKind::Music => (Color32::from_rgb(14, 52, 68), theme::ACCENT_CYAN),
             };
             let label = if clip.muted {
-                format!("🔇 {}", clip.name)
+                format!("Muted: {}", clip.name)
             } else {
                 format!("{}  ({:.1}s)", clip.name, clip.duration_sec)
             };
@@ -843,8 +891,12 @@ fn show_timeline(ui: &mut egui::Ui, app: &mut RushCutApp) {
                 accent,
                 is_sel,
                 &label,
-                !clip.muted,
-                clip.id.as_u128() as u64,
+                peaks.as_ref().map(|p| Waveform {
+                    peaks: p,
+                    source_in_sec: clip.source_in_sec,
+                    duration_sec: clip.duration_sec,
+                    gain: if clip.muted { 0.0 } else { clip.volume },
+                }),
             );
         }
 
@@ -864,10 +916,34 @@ fn show_timeline(ui: &mut egui::Ui, app: &mut RushCutApp) {
         );
         let head = Rect::from_center_size(Pos2::new(px, origin_y + 8.0), Vec2::new(12.0, 14.0));
         painter.rect_filled(head, CornerRadius::same(3), theme::ACCENT_RECORD);
+
+        // 8. Track names, pinned to the left while the lanes scroll
+        let column = Rect::from_min_max(
+            Pos2::new(pinned_x, rect.min.y),
+            Pos2::new(pinned_x + label_col_w - 4.0, rect.max.y),
+        );
+        painter.rect_filled(column, CornerRadius::ZERO, theme::BG_PANEL);
+        for ((name, accent, _), (y, h)) in track_defs.iter().zip(&lane_ys) {
+            let dot = Pos2::new(pinned_x + 8.0, y + h * 0.5);
+            painter.circle_filled(dot, 3.5, *accent);
+            painter.text(
+                dot + Vec2::new(12.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                *name,
+                egui::FontId::proportional(12.5),
+                theme::TEXT_SECONDARY,
+            );
+        }
     });
 }
 
-#[allow(clippy::too_many_arguments)]
+struct Waveform<'a> {
+    peaks: &'a [f32],
+    source_in_sec: f64,
+    duration_sec: f64,
+    gain: f32,
+}
+
 fn draw_styled_clip(
     painter: &egui::Painter,
     rect: Rect,
@@ -875,30 +951,35 @@ fn draw_styled_clip(
     accent: Color32,
     selected: bool,
     label: &str,
-    draw_waveform: bool,
-    seed: u64,
+    waveform: Option<Waveform>,
 ) {
     let radius = CornerRadius::same(6);
     painter.rect_filled(rect, radius, bg_fill);
 
-    // Subtle decorative waveform bars for audio clips
-    if draw_waveform && rect.width() > 28.0 {
-        let wave_col = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 58);
-        let step = 4.0;
-        let mut x = rect.min.x + 8.0;
-        let mut i = 0u64;
-        let mid_y = rect.center().y;
-        let max_h = (rect.height() * 0.38).max(3.0);
-        while x < rect.max.x - 6.0 {
-            let hash = (seed.wrapping_mul(6364136223846793005).wrapping_add(i * 1442695040888963407) >> 32) as f32;
-            let amp = (0.25 + (hash % 100.0) / 130.0).min(1.0);
-            let h = max_h * amp;
+    if let Some(wave) = waveform.filter(|w| !w.peaks.is_empty()) {
+        let color = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 110);
+        let visible = rect.intersect(painter.clip_rect());
+        let max_h = rect.height() * 0.44;
+        let sec_per_px = wave.duration_sec / rect.width() as f64;
+        let mut x = rect.min.x + ((visible.min.x - rect.min.x) / 3.0).ceil() * 3.0;
+        while x < visible.max.x {
+            let from = wave.source_in_sec + (x - rect.min.x) as f64 * sec_per_px;
+            let to = from + 3.0 * sec_per_px;
+            let lo = (from * PEAKS_PER_SEC as f64) as usize;
+            let hi = ((to * PEAKS_PER_SEC as f64) as usize).max(lo + 1);
+            let end = hi.min(wave.peaks.len());
+            let peak = wave.peaks[lo.min(end)..end]
+                .iter()
+                .fold(0.0f32, |m, p| m.max(*p));
+            let h = ((peak * wave.gain).min(1.0).sqrt() * max_h).max(0.5);
             painter.line_segment(
-                [Pos2::new(x, mid_y - h), Pos2::new(x, mid_y + h)],
-                Stroke::new(2.0_f32, wave_col),
+                [
+                    Pos2::new(x, rect.center().y - h),
+                    Pos2::new(x, rect.center().y + h),
+                ],
+                Stroke::new(2.0_f32, color),
             );
-            x += step;
-            i += 1;
+            x += 3.0;
         }
     }
 
@@ -1069,10 +1150,10 @@ fn show_inspector(ui: &mut egui::Ui, app: &mut RushCutApp) {
     // 1. Selected Item Card
     theme::studio_card(ui, |ui| match app.selected {
         SelectedItem::Zoom(id) => {
-            theme::section_label(ui, "Cap-Style Zoom");
+            theme::section_label(ui, "Zoom");
             ui.add_space(4.0);
             ui.label(
-                RichText::new("Click anywhere on the preview to aim the zoom target.")
+                RichText::new("Click the preview to choose what to zoom in on.")
                     .size(11.5)
                     .color(theme::ACCENT_PURPLE),
             );
@@ -1090,10 +1171,10 @@ fn show_inspector(ui: &mut egui::Ui, app: &mut RushCutApp) {
                     .add(egui::Slider::new(&mut seg.scale, 1.1..=3.5).text("Scale"))
                     .changed();
                 changed |= ui
-                    .add(egui::Slider::new(&mut seg.target_x, 0.0..=1.0).text("Target X"))
+                    .add(egui::Slider::new(&mut seg.target_x, 0.0..=1.0).text("Across"))
                     .changed();
                 changed |= ui
-                    .add(egui::Slider::new(&mut seg.target_y, 0.0..=1.0).text("Target Y"))
+                    .add(egui::Slider::new(&mut seg.target_y, 0.0..=1.0).text("Down"))
                     .changed();
                 ui.horizontal(|ui| {
                     changed |= ui
@@ -1115,14 +1196,13 @@ fn show_inspector(ui: &mut egui::Ui, app: &mut RushCutApp) {
                 });
                 seg.end_sec = seg.end_sec.max(seg.start_sec + 0.4);
                 changed |= ui
-                    .add(egui::Slider::new(&mut seg.transition_in_sec, 0.1..=1.0).text("Ease In"))
+                    .add(egui::Slider::new(&mut seg.transition_in_sec, 0.1..=1.0).text("Ease in"))
                     .changed();
                 changed |= ui
-                    .add(egui::Slider::new(&mut seg.transition_out_sec, 0.1..=1.0).text("Ease Out"))
+                    .add(egui::Slider::new(&mut seg.transition_out_sec, 0.1..=1.0).text("Ease out"))
                     .changed();
 
                 ui.horizontal(|ui| {
-                    ui.label("Curve:");
                     changed |= ui
                         .selectable_value(&mut seg.easing, ZoomEasing::Snappy, "Snappy")
                         .changed();
@@ -1135,7 +1215,7 @@ fn show_inspector(ui: &mut egui::Ui, app: &mut RushCutApp) {
                 });
 
                 ui.add_space(6.0);
-                if ui.button("🗑 Delete Zoom").clicked() {
+                if ui.button("Delete zoom").clicked() {
                     delete_me = true;
                 }
             }
@@ -1149,10 +1229,16 @@ fn show_inspector(ui: &mut egui::Ui, app: &mut RushCutApp) {
             }
         }
         SelectedItem::VideoClip(id) => {
-            theme::section_label(ui, "Video Clip");
+            theme::section_label(ui, "Video clip");
             ui.add_space(6.0);
             let mut changed = false;
             let mut delete_me = false;
+            let clips = &app.project.timeline.video_clips;
+            let clip_source_dur = clips
+                .iter()
+                .find(|c| c.id == id)
+                .and_then(|c| app.project.asset(c.asset_id))
+                .map(|a| a.duration_sec);
             if let Some(clip) = app
                 .project
                 .timeline
@@ -1161,6 +1247,7 @@ fn show_inspector(ui: &mut egui::Ui, app: &mut RushCutApp) {
                 .find(|c| c.id == id)
             {
                 ui.text_edit_singleline(&mut clip.name);
+                let source_dur = clip_source_dur.unwrap_or(7200.0);
                 ui.horizontal(|ui| {
                     changed |= ui
                         .add(
@@ -1185,18 +1272,28 @@ fn show_inspector(ui: &mut egui::Ui, app: &mut RushCutApp) {
                     .add(
                         egui::DragValue::new(&mut clip.source_in_sec)
                             .speed(0.05)
-                            .range(0.0..=7200.0)
-                            .prefix("Trim In: ")
+                            .range(0.0..=(source_dur - 0.1).max(0.0))
+                            .prefix("Source start ")
                             .suffix("s"),
                     )
                     .changed();
-                changed |= ui
+                // Changing speed plays the same part of the video, so the clip gets
+                // shorter or longer.
+                let old_speed = clip.speed.max(0.1);
+                if ui
                     .add(egui::Slider::new(&mut clip.speed, 0.25..=3.0).text("Speed"))
-                    .changed();
+                    .on_hover_text("Changes the picture only; audio keeps its normal speed")
+                    .changed()
+                {
+                    clip.duration_sec *= (old_speed / clip.speed.max(0.1)) as f64;
+                    changed = true;
+                }
+                let longest = (source_dur - clip.source_in_sec) / clip.speed.max(0.1) as f64;
+                clip.duration_sec = clip.duration_sec.min(longest).max(0.1);
                 ui.add(egui::Slider::new(&mut clip.volume, 0.0..=2.0).text("Volume"));
-                ui.checkbox(&mut clip.muted, "Mute original audio");
+                ui.checkbox(&mut clip.muted, "Mute the video's own audio");
                 ui.add_space(6.0);
-                if ui.button("🗑 Ripple Delete").clicked() {
+                if ui.button("Delete and close gap").clicked() {
                     delete_me = true;
                 }
             }
@@ -1210,7 +1307,7 @@ fn show_inspector(ui: &mut egui::Ui, app: &mut RushCutApp) {
             }
         }
         SelectedItem::AudioClip(id) => {
-            theme::section_label(ui, "Audio / Voiceover Clip");
+            theme::section_label(ui, "Audio clip");
             ui.add_space(6.0);
             let mut delete_me = false;
             if let Some(clip) = app
@@ -1222,7 +1319,7 @@ fn show_inspector(ui: &mut egui::Ui, app: &mut RushCutApp) {
             {
                 ui.text_edit_singleline(&mut clip.name);
                 ui.label(
-                    RichText::new(format!("Track: {} (drag vertically to switch)", clip.track.label()))
+                    RichText::new(format!("{} track. Drag the clip up or down to change it.", clip.track.label()))
                         .size(11.0)
                         .color(theme::TEXT_MUTED),
                 );
@@ -1243,12 +1340,12 @@ fn show_inspector(ui: &mut egui::Ui, app: &mut RushCutApp) {
                     );
                 });
                 ui.add(egui::Slider::new(&mut clip.volume, 0.0..=2.5).text("Volume"));
-                ui.add(egui::Slider::new(&mut clip.fade_in_sec, 0.0..=2.0).text("Fade In"));
-                ui.add(egui::Slider::new(&mut clip.fade_out_sec, 0.0..=2.0).text("Fade Out"));
-                ui.checkbox(&mut clip.duck_other_tracks, "Auto-duck System/Music");
-                ui.checkbox(&mut clip.muted, "Mute clip");
+                ui.add(egui::Slider::new(&mut clip.fade_in_sec, 0.0..=2.0).text("Fade in"));
+                ui.add(egui::Slider::new(&mut clip.fade_out_sec, 0.0..=2.0).text("Fade out"));
+                ui.checkbox(&mut clip.duck_other_tracks, "Lower other audio while this plays");
+                ui.checkbox(&mut clip.muted, "Mute");
                 ui.add_space(6.0);
-                if ui.button("🗑 Delete Audio").clicked() {
+                if ui.button("Delete").clicked() {
                     delete_me = true;
                 }
             }
@@ -1258,11 +1355,11 @@ fn show_inspector(ui: &mut egui::Ui, app: &mut RushCutApp) {
             }
         }
         SelectedItem::None => {
-            theme::section_label(ui, "Inspector");
+            theme::section_label(ui, "Nothing selected");
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "Click any video rush, audio clip, or zoom pill on the timeline to inspect or drag it freely.",
+                    "Select a clip or zoom on the timeline to change it.",
                 )
                 .size(12.0)
                 .color(theme::TEXT_MUTED),
@@ -1274,27 +1371,31 @@ fn show_inspector(ui: &mut egui::Ui, app: &mut RushCutApp) {
 
     // 2. Cap-Style Canvas Beautifier Card
     theme::studio_card(ui, |ui| {
-        theme::section_label(ui, "Cap-Style Canvas");
+        theme::section_label(ui, "Background");
         ui.add_space(6.0);
         let mut style_changed = false;
-        ui.horizontal_wrapped(|ui| {
-            if ui.small_button("Midnight").clicked() {
-                app.project.canvas = CanvasStyle::midnight_indigo();
-                style_changed = true;
-            }
-            if ui.small_button("Sunset").clicked() {
-                app.project.canvas = CanvasStyle::sunset_coral();
-                style_changed = true;
-            }
-            if ui.small_button("Emerald").clicked() {
-                app.project.canvas = CanvasStyle::emerald_studio();
-                style_changed = true;
-            }
-            if ui.small_button("Full Bleed").clicked() {
-                app.project.canvas = CanvasStyle::full_bleed();
-                style_changed = true;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let size = Vec2::new((ui.available_width() - 24.0) / 4.0, 34.0);
+            for (label, style) in theme::canvas_presets() {
+                let selected = app.project.canvas.background == style.background;
+                if theme::canvas_swatch(ui, label, &style, selected, size).clicked() {
+                    app.project.canvas = style;
+                    style_changed = true;
+                }
             }
         });
+        if let BackgroundStyle::Gradient {
+            top_left,
+            bottom_right,
+        } = &mut app.project.canvas.background
+        {
+            ui.horizontal(|ui| {
+                ui.label("Colors");
+                style_changed |= ui.color_edit_button_srgb(top_left).changed();
+                style_changed |= ui.color_edit_button_srgb(bottom_right).changed();
+            });
+        }
 
         ui.add_space(4.0);
         style_changed |= ui
@@ -1307,19 +1408,90 @@ fn show_inspector(ui: &mut egui::Ui, app: &mut RushCutApp) {
             )
             .changed();
         style_changed |= ui
-            .checkbox(&mut app.project.canvas.shadow_enabled, "Drop Shadow")
+            .checkbox(&mut app.project.canvas.shadow_enabled, "Shadow")
             .changed();
         style_changed |= ui
-            .checkbox(&mut app.project.canvas.cursor_highlight, "Cursor Spotlight")
+            .checkbox(&mut app.project.canvas.cursor_highlight, "Highlight cursor")
             .changed();
         style_changed |= ui
-            .checkbox(&mut app.project.canvas.click_ripples, "Click Ripples")
+            .checkbox(&mut app.project.canvas.click_ripples, "Show clicks")
             .changed();
 
         if style_changed {
             app.preview_dirty = true;
         }
     });
+}
+
+/// Everything in the project, including items no longer on the timeline.
+fn show_media(ui: &mut egui::Ui, app: &mut RushCutApp) {
+    if theme::wide_button(ui, egui::Button::new("+ Import video…"), 32.0).clicked()
+    {
+        app.import_video_dialog();
+    }
+    ui.add_space(4.0);
+    if app.project.assets.is_empty() {
+        theme::hint(
+            ui,
+            "Recordings and imported files appear here. You can also drop files on the window.",
+        );
+        return;
+    }
+    let mut add = None;
+    let mut locate = None;
+    for asset in &app.project.assets {
+        let missing = app.missing_media.contains(&asset.id);
+        egui::Frame::new()
+            .fill(theme::BG_CARD)
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if missing {
+                            if ui.button("Locate…").clicked() {
+                                locate = Some(asset.id);
+                            }
+                        } else if ui
+                            .button("Add")
+                            .on_hover_text("Add to the timeline")
+                            .clicked()
+                        {
+                            add = Some(asset.id);
+                        }
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.add(egui::Label::new(&asset.name).truncate())
+                                .on_hover_text(asset.path.display().to_string());
+                            let kind = match asset.kind {
+                                AssetKind::VideoRush => "Video",
+                                AssetKind::SystemAudio => "Computer audio",
+                                AssetKind::MicrophoneAudio => "Microphone",
+                                AssetKind::VoiceoverAudio => "Voiceover",
+                                AssetKind::MusicAudio => "Music",
+                            };
+                            let (text, color) = if missing {
+                                ("File not found".to_string(), theme::ACCENT_AMBER)
+                            } else {
+                                (
+                                    format!("{kind}, {:.1}s", asset.duration_sec),
+                                    theme::TEXT_MUTED,
+                                )
+                            };
+                            ui.label(RichText::new(text).size(11.5).color(color));
+                        });
+                    });
+                });
+            });
+    }
+    if let Some(id) = add {
+        app.add_asset_to_timeline(id);
+    }
+    if let Some(id) = locate {
+        if let Some(file) = rfd::FileDialog::new().pick_file() {
+            app.relink_media(id, file);
+        }
+    }
 }
 
 fn fmt_time(sec: f64) -> String {

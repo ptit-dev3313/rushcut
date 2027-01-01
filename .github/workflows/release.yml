@@ -1,0 +1,48 @@
+name: Release
+
+# Started by the tag that scripts/release.ps1 pushes. Installed apps update from the result.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: test
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      # No cache here: what users install is built from the tagged source only.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check that the tag matches Cargo.toml
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json).packages.
+              Where({ $_.name -eq 'rushcut-app' }).version
+          if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "Cargo.toml says $version" }
+
+      - run: cargo install cargo-about --version 0.9.3 --locked --features cli
+
+      - name: Build the installer
+        shell: pwsh
+        run: ./scripts/package.ps1
+
+      - name: Publish
+        shell: pwsh
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          dotnet vpk upload github --outputDir target/dist/releases --publish `
+            --repoUrl "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY" --token $env:TOKEN `
+            --tag $env:GITHUB_REF_NAME --releaseName "RushCut $env:GITHUB_REF_NAME"

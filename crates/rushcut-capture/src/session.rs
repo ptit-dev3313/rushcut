@@ -3,7 +3,7 @@ use crate::screen::ScreenCapturer;
 use crate::targets::CaptureTarget;
 use anyhow::{anyhow, Result};
 use chrono::Local;
-use crossbeam_channel::{bounded, Receiver};
+use crossbeam_channel::bounded;
 use rushcut_codec::{Mp4EncoderConfig, Mp4VideoWriter};
 use rushcut_core::CursorTrack;
 use std::path::PathBuf;
@@ -11,6 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+/// Frames in flight between capture and encoding.
+const FRAME_BUFFERS: usize = 4;
 
 #[derive(Debug, Clone)]
 pub struct CaptureConfig {
@@ -21,14 +24,6 @@ pub struct CaptureConfig {
     pub record_mic: bool,
     pub mic_device: Option<String>,
     pub output_dir: PathBuf,
-}
-
-#[derive(Debug, Clone)]
-pub struct PreviewImage {
-    pub width: u32,
-    pub height: u32,
-    /// RGBA8888 downscaled preview frame for egui texture upload.
-    pub rgba: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -57,7 +52,6 @@ pub struct CaptureSession {
     video_handle: Option<JoinHandle<Result<(CursorTrack, f64, u32, u32)>>>,
     sys_recorder: Option<AudioRecorder>,
     mic_recorder: Option<AudioRecorder>,
-    preview_rx: Receiver<PreviewImage>,
     stats: RecordingStats,
     rush_name: String,
     video_path: PathBuf,
@@ -85,8 +79,8 @@ impl CaptureSession {
         let stats = RecordingStats::default();
         let stop_flag = Arc::new(AtomicBool::new(false));
 
-        let mut capturer = ScreenCapturer::new(config.target.clone())?;
-        let (width, height) = capturer.dimensions();
+        let target = config.target.clone();
+        let (width, height) = ScreenCapturer::new(target.clone())?.dimensions();
         let fps = config.fps.max(1);
 
         // Pure-Rust H.264 + MP4 writer (zero external FFmpeg!)
@@ -96,10 +90,11 @@ impl CaptureSession {
                 width,
                 height,
                 fps,
-                video_bitrate_bps: 10_000_000,
+                video_bitrate_bps: 16_000_000,
                 audio_sample_rate: None,
                 audio_bitrate_bps: 0,
                 title: Some(rush_name.clone()),
+                realtime: true,
             },
         )?;
 
@@ -138,56 +133,81 @@ impl CaptureSession {
             None
         };
 
-        let (preview_tx, preview_rx) = bounded::<PreviewImage>(2);
         let stop_clone = stop_flag.clone();
         let stats_clone = stats.clone();
 
+        // Encoding runs on its own thread, so it doesn't add to the time between captures.
+        // Buffers circulate between the two; when encoding falls behind, capture waits for a
+        // free buffer and simply produces fewer frames, each with its correct time.
+        let (full_tx, full_rx) = bounded::<(Vec<u8>, f64)>(FRAME_BUFFERS);
+        let (free_tx, free_rx) = bounded::<Vec<u8>>(FRAME_BUFFERS);
+        for _ in 0..FRAME_BUFFERS {
+            let _ = free_tx.send(vec![0u8; (width * height * 4) as usize]);
+        }
+        let encoder = thread::spawn(move || -> Result<()> {
+            for (frame, pts) in full_rx {
+                mp4_writer.write_bgra_frame_at(&frame, pts)?;
+                let _ = free_tx.send(frame);
+            }
+            mp4_writer.finish()
+        });
+
         let video_handle = thread::spawn(move || -> Result<(CursorTrack, f64, u32, u32)> {
+            // Created here because GDI handles belong to one thread.
+            let mut capturer = ScreenCapturer::new(target)?;
             let frame_interval = Duration::from_secs_f64(1.0 / fps as f64);
             let start = Instant::now();
             let mut next_tick = start;
             let mut cursor_track = CursorTrack::default();
-            let mut frame_idx = 0u64;
+            let mut frames = 0u64;
+            let mut spare = None;
 
             while !stop_clone.load(Ordering::Relaxed) {
-                let now = Instant::now();
-                let elapsed = now.duration_since(start).as_secs_f64();
+                // Fails only if the encoder stopped with an error, reported by `join` below.
+                let Some(mut frame) = spare.take().or_else(|| free_rx.recv().ok()) else {
+                    break;
+                };
+
+                let now = start.elapsed();
+                let elapsed = now.as_secs_f64();
                 stats_clone
                     .elapsed_ms
-                    .store((elapsed * 1000.0) as u64, Ordering::Relaxed);
+                    .store(now.as_millis() as u64, Ordering::Relaxed);
+                cursor_track.samples.push(capturer.sample_cursor(elapsed));
 
-                let cursor_sample = capturer.sample_cursor(elapsed);
-                cursor_track.samples.push(cursor_sample);
-
-                if let Ok(bgra) = capturer.capture_frame() {
-                    if let Err(e) = mp4_writer.write_bgra_frame(bgra) {
-                        tracing::error!("MP4 encode frame error: {}", e);
-                        break;
+                match capturer.capture_frame(&mut frame) {
+                    Ok(()) => {
+                        // The first frame starts the video, whatever its capture took.
+                        let pts = if frames == 0 { 0.0 } else { elapsed };
+                        if full_tx.send((frame, pts)).is_err() {
+                            break;
+                        }
+                        frames += 1;
+                        stats_clone.frames_captured.store(frames, Ordering::Relaxed);
                     }
-                    frame_idx += 1;
-                    stats_clone
-                        .frames_captured
-                        .store(frame_idx, Ordering::Relaxed);
-
-                    // Send a downscaled preview every 3rd frame to keep UI ultra-snappy
-                    if frame_idx % 3 == 0 && !preview_tx.is_full() {
-                        let preview = downscale_bgra_to_rgba(bgra, width, height, 640);
-                        let _ = preview_tx.try_send(preview);
+                    Err(e) => {
+                        tracing::warn!("Skipped a frame: {e}");
+                        spare = Some(frame);
                     }
                 }
 
                 next_tick += frame_interval;
-                let now_after = Instant::now();
-                if next_tick > now_after {
-                    thread::sleep(next_tick - now_after);
+                let now = Instant::now();
+                if next_tick > now {
+                    thread::sleep(next_tick - now);
                 } else {
-                    next_tick = now_after;
+                    next_tick = now;
                 }
             }
 
             let duration_sec = start.elapsed().as_secs_f64();
-            mp4_writer.finish()?;
-
+            drop(full_tx);
+            encoder
+                .join()
+                .map_err(|_| anyhow!("Encoder thread panicked"))??;
+            if frames == 0 {
+                return Err(anyhow!("No frame could be captured from this source"));
+            }
             Ok((cursor_track, duration_sec, width, height))
         });
 
@@ -196,7 +216,6 @@ impl CaptureSession {
             video_handle: Some(video_handle),
             sys_recorder,
             mic_recorder,
-            preview_rx,
             stats,
             rush_name,
             video_path,
@@ -209,14 +228,6 @@ impl CaptureSession {
 
     pub fn stats(&self) -> &RecordingStats {
         &self.stats
-    }
-
-    pub fn try_recv_preview(&self) -> Option<PreviewImage> {
-        let mut latest = None;
-        while let Ok(img) = self.preview_rx.try_recv() {
-            latest = Some(img);
-        }
-        latest
     }
 
     pub fn stop(mut self) -> Result<RecordedRush> {
@@ -254,33 +265,5 @@ impl CaptureSession {
             height,
             fps: self.fps as f32,
         })
-    }
-}
-
-fn downscale_bgra_to_rgba(bgra: &[u8], src_w: u32, src_h: u32, max_w: u32) -> PreviewImage {
-    let scale = (max_w as f32 / src_w.max(1) as f32).min(1.0);
-    let dst_w = ((src_w as f32 * scale) as u32).max(2);
-    let dst_h = ((src_h as f32 * scale) as u32).max(2);
-    let mut rgba = vec![0u8; (dst_w * dst_h * 4) as usize];
-
-    for dy in 0..dst_h {
-        let sy = ((dy as f32 / dst_h as f32) * src_h as f32) as u32;
-        let sy = sy.min(src_h - 1);
-        for dx in 0..dst_w {
-            let sx = ((dx as f32 / dst_w as f32) * src_w as f32) as u32;
-            let sx = sx.min(src_w - 1);
-            let si = ((sy * src_w + sx) * 4) as usize;
-            let di = ((dy * dst_w + dx) * 4) as usize;
-            rgba[di] = bgra[si + 2];
-            rgba[di + 1] = bgra[si + 1];
-            rgba[di + 2] = bgra[si];
-            rgba[di + 3] = 255;
-        }
-    }
-
-    PreviewImage {
-        width: dst_w,
-        height: dst_h,
-        rgba,
     }
 }

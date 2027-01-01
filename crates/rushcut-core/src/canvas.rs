@@ -10,7 +10,7 @@ pub enum BackgroundStyle {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CanvasStyle {
     pub background: BackgroundStyle,
     pub padding_px: u32,

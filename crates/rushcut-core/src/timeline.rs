@@ -2,7 +2,7 @@ use crate::zoom::ZoomSegment;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoClip {
     pub id: Uuid,
     pub asset_id: Uuid,
@@ -57,7 +57,7 @@ impl AudioTrackKind {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioClip {
     pub id: Uuid,
     pub asset_id: Uuid,
@@ -80,7 +80,7 @@ impl AudioClip {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Timeline {
     pub video_clips: Vec<VideoClip>,
     pub audio_clips: Vec<AudioClip>,

@@ -1,24 +1,34 @@
 use crate::audio_player::TimelineAudioPlayer;
 use crate::preview_worker::{PreviewRequest, PreviewWorker};
-use crate::{editor_ui, export_ui, recorder_ui, theme};
-use crossbeam_channel::Receiver;
+use crate::history::History;
+use crate::options_ui::OptionsForm;
+use crate::project_ops::{open_folder, Dialog, ProjectAction};
+use crate::settings::AppSettings;
+use crate::updater::Updater;
+use crate::shortcuts::{Action, Shortcut};
+use crate::waveform::WaveformCache;
+use crate::window_mode::{WindowMode, WindowState, SETTLE_TIME};
+use crate::{editor_ui, export_ui, home_ui, recorder_ui, theme};
+use crossbeam_channel::{Receiver, Sender};
 use egui::{Color32, ColorImage, RichText, TextureHandle, TextureOptions};
 use rushcut_capture::{
     enumerate_monitors, enumerate_windows, list_input_devices, list_loopback_devices,
     AudioDeviceInfo, AudioLevelMeter, AudioRecorder, CaptureConfig, CaptureSession, CaptureTarget,
-    MonitorInfo, WindowInfo,
+    GlobalHotkey, MonitorInfo, WindowInfo,
 };
 use rushcut_core::{
-    generate_auto_zooms, AssetKind, AudioTrackKind, CursorTrack, MediaAsset, Project, ZoomSegment,
+    generate_auto_zooms, project_dir, AssetKind, AudioClip, AudioTrackKind, CursorTrack, MediaAsset,
+    Project, VideoClip, ZoomSegment,
 };
-use rushcut_render::{mix_timeline_to_pcm, probe_media, ExportProgress};
+use rushcut_render::{mix_timeline_to_pcm, probe_media, ExportProgress, Mp4VideoStream};
 use rushcut_youtube::{
     OAuthCredentials, UploadMetadata, UploadProgress, UploadedVideo, YouTubeAuth,
 };
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +36,26 @@ pub enum StudioTab {
     Record,
     Edit,
     Export,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidePanelTab {
+    Inspector,
+    Media,
+}
+
+pub struct StatusBanner {
+    pub text: String,
+    pub color: Color32,
+    /// Errors stay until dismissed.
+    pub expires: Option<Instant>,
+}
+
+/// Mixed timeline audio, reused until the clips change.
+pub struct MixCache {
+    video: Vec<VideoClip>,
+    audio: Vec<AudioClip>,
+    pcm: Arc<Vec<f32>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,23 +126,43 @@ pub enum TimelineDrag {
 pub struct RushCutApp {
     pub tab: StudioTab,
     pub project: Project,
+    /// File of the open project. `None` shows the home screen.
     pub project_path: Option<PathBuf>,
-    pub rushes_dir: PathBuf,
-    pub status_banner: Option<(String, Color32)>,
+    /// The project as last written to disk.
+    pub saved_project: Project,
+    pub dirty_since: Option<Instant>,
+    pub history: History,
+    pub missing_media: HashSet<Uuid>,
+    pub settings: AppSettings,
+    /// Last change of each `settings.recent` entry; `None` if the file is gone.
+    pub recent_modified: Vec<Option<SystemTime>>,
+    pub dialog: Option<Dialog>,
+    pub allow_close: bool,
+    pub window_title: String,
+    pub window: WindowState,
+    pub updater: Updater,
+
+    /// Off in tests: the shortcut would reach into other programs.
+    pub hotkey_enabled: bool,
+    hotkey: Option<GlobalHotkey>,
+    hotkey_wanted: Option<Shortcut>,
+    /// Why the recording shortcut doesn't work outside RushCut.
+    pub hotkey_error: Option<String>,
+    hotkey_tx: Sender<()>,
+    hotkey_rx: Receiver<()>,
+    pub status_banner: Option<StatusBanner>,
 
     // Recorder state
     pub monitors: Vec<MonitorInfo>,
     pub windows: Vec<WindowInfo>,
     pub selected_target: Option<CaptureTarget>,
-    pub capture_fps: u32,
-    pub record_system_audio: bool,
-    pub record_mic: bool,
     pub input_devices: Vec<AudioDeviceInfo>,
     pub loopback_devices: Vec<AudioDeviceInfo>,
     pub selected_mic: Option<String>,
     pub selected_loopback: Option<String>,
     pub active_session: Option<CaptureSession>,
-    pub rec_preview_tex: Option<TextureHandle>,
+    /// Set while the window shrinks, just before the capture starts.
+    pub recording_requested: Option<Instant>,
 
     // Editor state
     pub playhead_sec: f64,
@@ -124,8 +174,13 @@ pub struct RushCutApp {
     pub selected: SelectedItem,
     pub preview_worker: PreviewWorker,
     pub editor_preview_tex: Option<TextureHandle>,
+    pub preview_error: Option<String>,
+    pub side_tab: SidePanelTab,
+    pub waveforms: WaveformCache,
+    pub mix_cache: Option<MixCache>,
     pub last_preview_requested_sec: f64,
     pub preview_dirty: bool,
+    pub preview_has_source: bool,
     pub audio_player: Option<TimelineAudioPlayer>,
 
     // Live Voiceover recording over video in the editor!
@@ -156,16 +211,7 @@ pub enum UploadEvent {
 }
 
 impl RushCutApp {
-    pub fn new() -> Self {
-        let preview_worker = PreviewWorker::spawn();
-
-        let base_dir = directories::UserDirs::new()
-            .and_then(|d| d.video_dir().map(|v| v.to_path_buf()))
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("RushCut");
-        let rushes_dir = base_dir.join("Rushes");
-        let _ = std::fs::create_dir_all(&rushes_dir);
-
+    pub fn new(ctx: &egui::Context, settings: AppSettings, open: Option<PathBuf>) -> Self {
         let monitors = enumerate_monitors();
         let windows = enumerate_windows();
         let selected_target = monitors.first().cloned().map(CaptureTarget::Monitor);
@@ -193,26 +239,39 @@ impl RushCutApp {
             .and_then(|a| a.load_tokens())
             .is_some();
 
-        let status_banner = None;
-
-        Self {
+        let project = Project::default();
+        let (hotkey_tx, hotkey_rx) = crossbeam_channel::bounded(1);
+        let mut app = Self {
             tab: StudioTab::Record,
-            project: Project::default(),
+            saved_project: project.clone(),
+            history: History::new(&project),
+            project,
             project_path: None,
-            rushes_dir: rushes_dir.clone(),
-            status_banner,
+            dirty_since: None,
+            missing_media: HashSet::new(),
+            settings,
+            recent_modified: Vec::new(),
+            dialog: None,
+            allow_close: false,
+            window_title: String::new(),
+            window: WindowState::default(),
+            updater: Updater::disabled(),
+            hotkey_enabled: false,
+            hotkey: None,
+            hotkey_wanted: None,
+            hotkey_error: None,
+            hotkey_tx,
+            hotkey_rx,
+            status_banner: None,
             monitors,
             windows,
             selected_target,
-            capture_fps: 60,
-            record_system_audio: true,
-            record_mic: true,
             input_devices,
             loopback_devices,
             selected_mic,
             selected_loopback,
             active_session: None,
-            rec_preview_tex: None,
+            recording_requested: None,
             playhead_sec: 0.0,
             is_playing: false,
             last_tick: Instant::now(),
@@ -220,14 +279,19 @@ impl RushCutApp {
             snap_enabled: true,
             timeline_drag: None,
             selected: SelectedItem::None,
-            preview_worker,
+            preview_worker: PreviewWorker::spawn(ctx.clone()),
             editor_preview_tex: None,
+            preview_error: None,
+            side_tab: SidePanelTab::Inspector,
+            waveforms: WaveformCache::spawn(ctx.clone()),
+            mix_cache: None,
             last_preview_requested_sec: -1.0,
             preview_dirty: true,
+            preview_has_source: false,
             audio_player: None,
             voiceover_recorder: None,
             voiceover_meter: AudioLevelMeter::default(),
-            export_output_path: base_dir.join("RushCut_YouTube_Export.mp4"),
+            export_output_path: PathBuf::new(),
             export_rx: None,
             export_cancel: Arc::new(AtomicBool::new(false)),
             export_progress: None,
@@ -240,7 +304,12 @@ impl RushCutApp {
             yt_upload_rx: None,
             yt_upload_progress: None,
             yt_uploaded_video: None,
+        };
+        app.refresh_recent();
+        if let Some(path) = open {
+            app.request_action(ProjectAction::Open(path));
         }
+        app
     }
 
     pub fn refresh_devices(&mut self) {
@@ -251,36 +320,59 @@ impl RushCutApp {
         if self.selected_target.is_none() {
             self.selected_target = self.monitors.first().cloned().map(CaptureTarget::Monitor);
         }
-        self.set_status("Monitors, windows & audio devices refreshed!", theme::ACCENT_EMERALD);
+        self.set_status("Screens, windows and audio devices refreshed", theme::ACCENT_EMERALD);
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>, color: Color32) {
-        self.status_banner = Some((msg.into(), color));
+        self.status_banner = Some(StatusBanner {
+            text: msg.into(),
+            color,
+            expires: Some(Instant::now() + Duration::from_secs(8)),
+        });
     }
 
+    pub fn set_error(&mut self, msg: impl Into<String>) {
+        self.status_banner = Some(StatusBanner {
+            text: msg.into(),
+            color: theme::ACCENT_RECORD,
+            expires: None,
+        });
+    }
+
+    /// Shrinks the window to the recording bar; the capture starts once that is done.
     pub fn start_recording(&mut self) {
-        let Some(target) = self.selected_target.clone() else {
+        self.stop_playback();
+        if self.selected_target.is_none() {
             self.set_status("Please select a monitor or app window to record.", theme::ACCENT_AMBER);
+            return;
+        }
+        self.recording_requested = Some(Instant::now());
+    }
+
+    fn start_capture(&mut self) {
+        let (Some(output_dir), Some(target)) = (self.media_dir(), self.selected_target.clone())
+        else {
             return;
         };
 
         let cfg = CaptureConfig {
             target,
-            fps: self.capture_fps,
-            record_system_audio: self.record_system_audio,
+            fps: self.settings.capture_fps,
+            record_system_audio: self.settings.record_system_audio,
             system_audio_device: self.selected_loopback.clone(),
-            record_mic: self.record_mic,
+            record_mic: self.settings.record_mic,
             mic_device: self.selected_mic.clone(),
-            output_dir: self.rushes_dir.clone(),
+            output_dir,
         };
 
         match CaptureSession::start(cfg) {
             Ok(session) => {
                 self.active_session = Some(session);
-                self.set_status("Recording in progress...", theme::ACCENT_RECORD);
+                self.settings.save();
+                self.status_banner = None;
             }
             Err(e) => {
-                self.set_status(format!("Failed to start recording: {}", e), theme::ACCENT_RECORD);
+                self.set_error(format!("Failed to start recording: {}", e));
             }
         }
     }
@@ -291,162 +383,188 @@ impl RushCutApp {
         };
         match session.stop() {
             Ok(rush) => {
-                let video_asset = MediaAsset {
-                    id: Uuid::new_v4(),
-                    name: rush.name.clone(),
-                    kind: AssetKind::VideoRush,
-                    path: rush.video_path,
-                    duration_sec: rush.duration_sec.max(0.2),
-                    width: rush.width,
-                    height: rush.height,
-                    fps: rush.fps,
-                    cursor_track_path: Some(rush.cursor_track_path.clone()),
-                };
-                let vid_id = self.project.add_asset(video_asset);
-                let (_clip_id, timeline_start) = self.project.timeline.append_video_clip(
-                    vid_id,
-                    rush.name.clone(),
-                    rush.duration_sec.max(0.2),
-                );
-
-                if let Some(sys_p) = rush.system_audio_path {
-                    let a_id = self.project.add_asset(MediaAsset {
+                let dur = rush.duration_sec.max(0.2);
+                self.add_rush(
+                    MediaAsset {
                         id: Uuid::new_v4(),
-                        name: format!("{} (System)", rush.name),
-                        kind: AssetKind::SystemAudio,
-                        path: sys_p,
-                        duration_sec: rush.duration_sec.max(0.2),
-                        width: 0,
-                        height: 0,
-                        fps: 0.0,
-                        cursor_track_path: None,
-                    });
-                    self.project.timeline.add_audio_clip(
-                        a_id,
-                        format!("{} Sys", rush.name),
-                        AudioTrackKind::SystemAudio,
-                        timeline_start,
-                        rush.duration_sec.max(0.2),
+                        name: rush.name.clone(),
+                        kind: AssetKind::VideoRush,
+                        path: rush.video_path,
+                        duration_sec: dur,
+                        width: rush.width,
+                        height: rush.height,
+                        fps: rush.fps,
+                        cursor_track_path: Some(rush.cursor_track_path),
+                    },
+                    rush.system_audio_path,
+                    rush.mic_audio_path,
+                );
+                // A finished take must survive a crash, whatever the autosave setting.
+                if self.save_project() {
+                    self.set_status(
+                        format!("Recorded {dur:.1}s and added it to the timeline"),
+                        theme::ACCENT_EMERALD,
                     );
                 }
-
-                if let Some(mic_p) = rush.mic_audio_path {
-                    let a_id = self.project.add_asset(MediaAsset {
-                        id: Uuid::new_v4(),
-                        name: format!("{} (Mic)", rush.name),
-                        kind: AssetKind::MicrophoneAudio,
-                        path: mic_p,
-                        duration_sec: rush.duration_sec.max(0.2),
-                        width: 0,
-                        height: 0,
-                        fps: 0.0,
-                        cursor_track_path: None,
-                    });
-                    self.project.timeline.add_audio_clip(
-                        a_id,
-                        format!("{} Mic", rush.name),
-                        AudioTrackKind::Microphone,
-                        timeline_start,
-                        rush.duration_sec.max(0.2),
-                    );
-                }
-
-                self.preview_dirty = true;
-                self.set_status(
-                    format!("Saved {} ({:.1}s) and added to timeline!", rush.name, rush.duration_sec),
-                    theme::ACCENT_EMERALD,
-                );
             }
             Err(e) => {
-                self.set_status(format!("Error stopping recording: {}", e), theme::ACCENT_RECORD);
+                self.set_error(format!("Error stopping recording: {}", e));
             }
         }
     }
 
-    /// Imports an external video rush (MP4/MOV/MKV/WEBM) into the project & timeline.
-    pub fn import_video_dialog(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("Video files", &["mp4", "mov", "mkv", "webm", "avi"])
-            .pick_file()
-        else {
-            return;
-        };
+    /// Adds a video with its optional separate audio tracks to the project and timeline.
+    fn add_rush(&mut self, video: MediaAsset, system: Option<PathBuf>, mic: Option<PathBuf>) {
+        let (name, dur) = (video.name.clone(), video.duration_sec);
+        let asset_id = self.project.add_asset(video);
+        let (clip_id, start) =
+            self.project
+                .timeline
+                .append_video_clip(asset_id, name.clone(), dur);
 
-        let name = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Imported Video")
-            .to_string();
-
-        let (dur, w, h, fps) = probe_media(&path)
-            .map(|p| (p.duration_sec, p.width, p.height, p.fps))
-            .unwrap_or((10.0, 1920, 1080, 30.0));
-
-        let asset = MediaAsset {
-            id: Uuid::new_v4(),
-            name: name.clone(),
-            kind: AssetKind::VideoRush,
-            path,
-            duration_sec: dur,
-            width: w.max(2),
-            height: h.max(2),
-            fps,
-            cursor_track_path: None,
-        };
-        let id = self.project.add_asset(asset);
-        let (clip_id, _) = self.project.timeline.append_video_clip(id, name.clone(), dur);
+        for (path, kind, track, suffix) in [
+            (system, AssetKind::SystemAudio, AudioTrackKind::SystemAudio, "System"),
+            (mic, AssetKind::MicrophoneAudio, AudioTrackKind::Microphone, "Mic"),
+        ] {
+            let Some(path) = path else { continue };
+            let name = format!("{name} ({suffix})");
+            let id = self.project.add_asset(audio_asset(name.clone(), kind, path, dur));
+            self.project
+                .timeline
+                .add_audio_clip(id, name, track, start, dur);
+        }
         self.selected = SelectedItem::VideoClip(clip_id);
         self.preview_dirty = true;
-        self.set_status(format!("Imported video '{}' ({:.1}s)", name, dur), theme::ACCENT_EMERALD);
     }
 
-    /// Imports an audio file (WAV/MP3/AAC/FLAC/OGG) as a Voiceover or Music overlay at the playhead!
-    pub fn import_audio_overlay_dialog(&mut self, track: AudioTrackKind) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("Audio files", &["wav", "mp3", "m4a", "aac", "flac", "ogg"])
-            .pick_file()
-        else {
-            return;
-        };
+    pub fn import_video_dialog(&mut self) {
+        if let Some(paths) = rfd::FileDialog::new()
+            .add_filter("MP4 video (H.264)", VIDEO_EXTS)
+            .pick_files()
+        {
+            self.import_files(&paths, AudioTrackKind::Voiceover);
+        }
+    }
 
+    pub fn import_audio_overlay_dialog(&mut self, track: AudioTrackKind) {
+        if let Some(paths) = rfd::FileDialog::new()
+            .add_filter("Audio", AUDIO_EXTS)
+            .pick_files()
+        {
+            self.import_files(&paths, track);
+        }
+    }
+
+    /// Imports videos at the end of the timeline and audio at the playhead. Files are used
+    /// where they are, not copied.
+    pub fn import_files(&mut self, paths: &[PathBuf], audio_track: AudioTrackKind) {
+        let mut imported = 0usize;
+        let mut failed = Vec::new();
+        for path in paths {
+            let ext = path
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            let result = if VIDEO_EXTS.contains(&ext.as_str()) {
+                self.import_video(path)
+            } else if AUDIO_EXTS.contains(&ext.as_str()) {
+                self.import_audio(path, audio_track)
+            } else {
+                Err("unsupported file type".into())
+            };
+            match result {
+                Ok(()) => imported += 1,
+                Err(e) => failed.push(format!("{}: {e}", file_name(path))),
+            }
+        }
+        if !failed.is_empty() {
+            self.set_error(format!("Could not import {}", failed.join(", ")));
+        } else if imported > 0 {
+            self.set_status(format!("Imported {}", count(imported, "file")), theme::ACCENT_EMERALD);
+        }
+    }
+
+    fn import_video(&mut self, path: &Path) -> Result<(), String> {
+        let info = probe_media(path).map_err(|_| "the file can't be read".to_string())?;
+        if !info.has_video {
+            return Err("no video track found".into());
+        }
+        // Decode one frame now: only H.264 is supported, and a silent black clip is worse
+        // than an error.
+        Mp4VideoStream::open(path)
+            .and_then(|mut s| s.decode_at(0.0))
+            .map_err(|_| "only H.264 video is supported".to_string())?;
+
+        // RushCut recordings keep their audio and cursor data in files beside the video.
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let sidecar = |suffix: &str| {
+            let p = path.with_file_name(format!("{stem}{suffix}"));
+            p.exists().then_some(p)
+        };
+        self.add_rush(
+            MediaAsset {
+                id: Uuid::new_v4(),
+                name: stem.to_string(),
+                kind: AssetKind::VideoRush,
+                path: path.to_path_buf(),
+                duration_sec: info.duration_sec,
+                width: info.width.max(2),
+                height: info.height.max(2),
+                fps: info.fps,
+                cursor_track_path: sidecar("_cursor.json"),
+            },
+            sidecar("_sys.wav"),
+            sidecar("_mic.wav"),
+        );
+        Ok(())
+    }
+
+    fn import_audio(&mut self, path: &Path, track: AudioTrackKind) -> Result<(), String> {
+        let info = probe_media(path).map_err(|_| "the file can't be read".to_string())?;
         let name = path
             .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Audio Overlay")
+            .unwrap_or_default()
+            .to_string_lossy()
             .to_string();
-
-        let dur = probe_media(&path)
-            .map(|p| p.duration_sec)
-            .unwrap_or(5.0);
-
         let kind = match track {
             AudioTrackKind::Music => AssetKind::MusicAudio,
             _ => AssetKind::VoiceoverAudio,
         };
+        let asset = audio_asset(name, kind, path.to_path_buf(), info.duration_sec);
+        let id = self.project.add_asset(asset);
+        self.add_asset_to_timeline(id);
+        Ok(())
+    }
 
-        let asset_id = self.project.add_asset(MediaAsset {
-            id: Uuid::new_v4(),
-            name: name.clone(),
-            kind,
-            path,
-            duration_sec: dur,
-            width: 0,
-            height: 0,
-            fps: 0.0,
-            cursor_track_path: None,
-        });
-        let clip_id = self.project.timeline.add_audio_clip(
-            asset_id,
-            name.clone(),
+    /// Puts a media item on the timeline: video at the end, audio at the playhead.
+    pub fn add_asset_to_timeline(&mut self, asset_id: Uuid) {
+        let Some(asset) = self.project.asset(asset_id).cloned() else {
+            return;
+        };
+        let track = match asset.kind {
+            AssetKind::VideoRush => {
+                let (id, _) = self.project.timeline.append_video_clip(
+                    asset.id,
+                    asset.name,
+                    asset.duration_sec,
+                );
+                self.selected = SelectedItem::VideoClip(id);
+                self.preview_dirty = true;
+                return;
+            }
+            AssetKind::SystemAudio => AudioTrackKind::SystemAudio,
+            AssetKind::MicrophoneAudio => AudioTrackKind::Microphone,
+            AssetKind::VoiceoverAudio => AudioTrackKind::Voiceover,
+            AssetKind::MusicAudio => AudioTrackKind::Music,
+        };
+        let id = self.project.timeline.add_audio_clip(
+            asset.id,
+            asset.name,
             track,
             self.playhead_sec,
-            dur,
+            asset.duration_sec,
         );
-        self.selected = SelectedItem::AudioClip(clip_id);
-        self.set_status(
-            format!("Added audio overlay '{}' at {:.1}s", name, self.playhead_sec),
-            theme::ACCENT_EMERALD,
-        );
+        self.selected = SelectedItem::AudioClip(id);
     }
 
     /// Starts or stops recording a LIVE voiceover directly over the video at the current playhead!
@@ -457,17 +575,12 @@ impl RushCutApp {
             match rec.stop() {
                 Ok(_) => {
                     let name = format!("Voiceover @{:.1}s", start_sec);
-                    let asset_id = self.project.add_asset(MediaAsset {
-                        id: Uuid::new_v4(),
-                        name: name.clone(),
-                        kind: AssetKind::VoiceoverAudio,
+                    let asset_id = self.project.add_asset(audio_asset(
+                        name.clone(),
+                        AssetKind::VoiceoverAudio,
                         path,
-                        duration_sec: dur,
-                        width: 0,
-                        height: 0,
-                        fps: 0.0,
-                        cursor_track_path: None,
-                    });
+                        dur,
+                    ));
                     let clip_id = self.project.timeline.add_audio_clip(
                         asset_id,
                         name,
@@ -477,17 +590,24 @@ impl RushCutApp {
                     );
                     self.selected = SelectedItem::AudioClip(clip_id);
                     self.set_status(
-                        format!("Voiceover recorded ({:.1}s) and placed on timeline!", dur),
+                        format!("Voiceover recorded ({dur:.1}s)"),
                         theme::ACCENT_EMERALD,
                     );
                 }
                 Err(e) => {
-                    self.set_status(format!("Voiceover save error: {}", e), theme::ACCENT_RECORD);
+                    self.set_error(format!("Voiceover save error: {}", e));
                 }
             }
         } else {
             let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
-            let vo_path = self.rushes_dir.join(format!("Voiceover_{}.wav", stamp));
+            let Some(dir) = self.media_dir() else {
+                return;
+            };
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                self.set_error(format!("Could not create {}: {e}", dir.display()));
+                return;
+            }
+            let vo_path = dir.join(format!("Voiceover_{}.wav", stamp));
             match AudioRecorder::start(
                 self.selected_mic.as_deref(),
                 false,
@@ -499,10 +619,10 @@ impl RushCutApp {
                     self.voiceover_recorder = Some((rec, vo_path, start_sec, Instant::now()));
                     // Start playing video so the user can narrate directly over it!
                     self.start_playback(false);
-                    self.set_status("Recording live voiceover over video...", theme::ACCENT_RECORD);
+                    self.set_status("Recording voiceover...", theme::ACCENT_RECORD);
                 }
                 Err(e) => {
-                    self.set_status(format!("Could not start mic for voiceover: {}", e), theme::ACCENT_RECORD);
+                    self.set_error(format!("Could not start mic for voiceover: {}", e));
                 }
             }
         }
@@ -510,6 +630,11 @@ impl RushCutApp {
 
     pub fn auto_generate_zooms(&mut self) {
         let mut added = 0usize;
+        // Regenerate instead of stacking duplicates; zooms added by hand stay.
+        self.project
+            .timeline
+            .zoom_segments
+            .retain(|z| !z.auto_generated);
         for clip in &self.project.timeline.video_clips {
             if let Some(asset) = self.project.asset(clip.asset_id) {
                 if let Some(ref cp) = asset.cursor_track_path {
@@ -530,12 +655,12 @@ impl RushCutApp {
         self.preview_dirty = true;
         if added > 0 {
             self.set_status(
-                format!("Auto-generated {} Cap-style smooth zoom segments from your clicks!", added),
+                format!("Added {} from your clicks", count(added, "zoom")),
                 theme::ACCENT_PURPLE,
             );
         } else {
             self.set_status(
-                "No recorded mouse clicks found. You can add manual Zoom keyframes with `+ Zoom` (Z)!",
+                "No mouse clicks were recorded. Use Zoom in to add a zoom by hand.",
                 theme::ACCENT_AMBER,
             );
         }
@@ -561,13 +686,58 @@ impl RushCutApp {
         self.last_tick = Instant::now();
 
         if with_audio {
-            if let Ok(pcm) = mix_timeline_to_pcm(&self.project) {
-                if !pcm.is_empty() {
-                    self.audio_player =
-                        TimelineAudioPlayer::play_from(Arc::new(pcm), self.playhead_sec).ok();
-                }
+            if let Some(pcm) = self.mixed_audio().filter(|p| !p.is_empty()) {
+                self.audio_player = TimelineAudioPlayer::play_from(pcm, self.playhead_sec).ok();
+            }
+            self.last_tick = Instant::now();
+        }
+    }
+
+    fn mixed_audio(&mut self) -> Option<Arc<Vec<f32>>> {
+        let t = &self.project.timeline;
+        if let Some(c) = &self.mix_cache {
+            if c.video == t.video_clips && c.audio == t.audio_clips {
+                return Some(c.pcm.clone());
             }
         }
+        let pcm = Arc::new(mix_timeline_to_pcm(&self.project).ok()?);
+        self.mix_cache = Some(MixCache {
+            video: t.video_clips.clone(),
+            audio: t.audio_clips.clone(),
+            pcm: pcm.clone(),
+        });
+        Some(pcm)
+    }
+
+    pub fn split_at_playhead(&mut self) {
+        if self.project.timeline.split_at(self.playhead_sec, true) {
+            self.preview_dirty = true;
+        }
+    }
+
+    pub fn delete_selected(&mut self) {
+        let t = &mut self.project.timeline;
+        match self.selected {
+            SelectedItem::VideoClip(id) => t.delete_video_clip(id, true),
+            SelectedItem::AudioClip(id) => t.delete_audio_clip(id),
+            SelectedItem::Zoom(id) => t.delete_zoom(id),
+            SelectedItem::None => return,
+        };
+        self.selected = SelectedItem::None;
+        self.preview_dirty = true;
+    }
+
+    pub fn seek(&mut self, sec: f64) {
+        self.stop_playback();
+        self.playhead_sec = sec.clamp(0.0, self.project.timeline.total_duration_sec());
+        self.preview_dirty = true;
+    }
+
+    /// Preview size in the aspect ratio of the export preset.
+    pub fn preview_size(&self) -> (u32, u32) {
+        let (w, h) = self.project.export_preset.resolution();
+        let scale = 1280.0 / w.max(h) as f32;
+        ((w as f32 * scale) as u32, (h as f32 * scale) as u32)
     }
 
     pub fn stop_playback(&mut self) {
@@ -583,58 +753,17 @@ impl RushCutApp {
         }
     }
 
-    pub fn save_project_dialog(&mut self) {
-        let path = self.project_path.clone().or_else(|| {
-            rfd::FileDialog::new()
-                .set_file_name("project.rushcut.json")
-                .add_filter("RushCut Project", &["json"])
-                .save_file()
-        });
-        if let Some(p) = path {
-            match self.project.save(&p) {
-                Ok(()) => {
-                    self.project_path = Some(p.clone());
-                    self.set_status(format!("Project saved to {}", p.display()), theme::ACCENT_EMERALD);
-                }
-                Err(e) => self.set_status(format!("Save failed: {}", e), theme::ACCENT_RECORD),
-            }
-        }
-    }
-
-    pub fn open_project_dialog(&mut self) {
-        if let Some(p) = rfd::FileDialog::new()
-            .add_filter("RushCut Project", &["json"])
-            .pick_file()
-        {
-            match Project::load(&p) {
-                Ok(proj) => {
-                    self.project = proj;
-                    self.project_path = Some(p);
-                    self.playhead_sec = 0.0;
-                    self.preview_dirty = true;
-                    self.tab = StudioTab::Edit;
-                    self.set_status("Project loaded!", theme::ACCENT_EMERALD);
-                }
-                Err(e) => self.set_status(format!("Open failed: {}", e), theme::ACCENT_RECORD),
-            }
-        }
-    }
-
     fn update_playback_and_previews(&mut self, ctx: &egui::Context) {
-        // 1. Update live recorder preview texture
-        if let Some(ref session) = self.active_session {
-            if let Some(img) = session.try_recv_preview() {
-                let color_img = ColorImage::from_rgba_unmultiplied(
-                    [img.width as usize, img.height as usize],
-                    &img.rgba,
-                );
-                self.rec_preview_tex = Some(ctx.load_texture(
-                    "rec_preview",
-                    color_img,
-                    TextureOptions::LINEAR,
-                ));
+        // 1. Recording: start it once the window has shrunk, then refresh time and meters.
+        // 10 times a second is enough and leaves the computer to the capture.
+        if let Some(requested) = self.recording_requested {
+            if requested.elapsed() >= SETTLE_TIME {
+                self.recording_requested = None;
+                self.start_capture();
             }
-            ctx.request_repaint();
+        }
+        if self.wanted_window_mode() == WindowMode::Bar {
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
 
         // 2. Advance timeline playhead during playback
@@ -654,7 +783,7 @@ impl RushCutApp {
                     self.stop_playback();
                 }
             }
-            ctx.request_repaint();
+            request_next_frame(ctx);
         }
 
         // 3. Request editor preview frame when playhead or zoom/canvas changes
@@ -663,32 +792,44 @@ impl RushCutApp {
             if self.preview_dirty || delta >= 0.04 {
                 self.preview_dirty = false;
                 self.last_preview_requested_sec = self.playhead_sec;
-                if let Some((clip, src_t)) = self.project.timeline.video_at(self.playhead_sec) {
-                    if let Some(asset) = self.project.asset(clip.asset_id) {
-                        self.preview_worker.request(PreviewRequest {
-                            asset_id: asset.id,
-                            video_path: asset.path.clone(),
-                            cursor_path: asset.cursor_track_path.clone(),
-                            source_time_sec: src_t,
-                            timeline_time_sec: self.playhead_sec,
-                            zoom_segments: self.project.timeline.zoom_segments.clone(),
-                            canvas: self.project.canvas.clone(),
-                        });
-                    }
+                let clip = self.project.timeline.video_at(self.playhead_sec);
+                let source =
+                    clip.and_then(|(c, t)| self.project.asset(c.asset_id).map(|a| (a, t)));
+                self.preview_has_source = source.is_some();
+                if let Some((asset, source_time_sec)) = source {
+                    self.preview_worker.request(PreviewRequest {
+                        asset_id: asset.id,
+                        video_path: asset.path.clone(),
+                        cursor_path: asset.cursor_track_path.clone(),
+                        source_time_sec,
+                        timeline_time_sec: self.playhead_sec,
+                        zoom_segments: self.project.timeline.zoom_segments.clone(),
+                        canvas: self.project.canvas.clone(),
+                        size: self.preview_size(),
+                    });
+                } else {
+                    self.editor_preview_tex = None;
+                    self.preview_error = None;
                 }
             }
 
-            if let Some(res) = self.preview_worker.poll() {
-                let color_img = ColorImage::from_rgba_unmultiplied(
-                    [res.width as usize, res.height as usize],
-                    &res.rgba,
-                );
-                self.editor_preview_tex = Some(ctx.load_texture(
-                    "editor_preview",
-                    color_img,
-                    TextureOptions::LINEAR,
-                ));
+            // A frame may still arrive after the playhead moved into a gap.
+            match self.preview_worker.poll().filter(|_| self.preview_has_source) {
+                Some(Ok(frame)) => {
+                    self.preview_error = None;
+                    let image = ColorImage::from_rgba_unmultiplied(
+                        [frame.width as usize, frame.height as usize],
+                        &frame.data,
+                    );
+                    set_texture(ctx, &mut self.editor_preview_tex, "editor_preview", image);
+                }
+                Some(Err(e)) => {
+                    self.editor_preview_tex = None;
+                    self.preview_error = Some(e);
+                }
+                None => {}
             }
+            self.waveforms.poll();
         }
 
         // 4. Poll export progress
@@ -706,7 +847,7 @@ impl RushCutApp {
             if finished {
                 self.export_rx = None;
             }
-            ctx.request_repaint();
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
 
         // 5. Poll YouTube upload progress
@@ -730,7 +871,7 @@ impl RushCutApp {
             if finished {
                 self.yt_upload_rx = None;
             }
-            ctx.request_repaint();
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
         if let Some((msg, col)) = yt_status {
             self.set_status(msg, col);
@@ -738,150 +879,430 @@ impl RushCutApp {
     }
 }
 
+const VIDEO_EXTS: &[&str] = &["mp4", "m4v", "mov"];
+const AUDIO_EXTS: &[&str] = &["wav", "mp3", "m4a", "aac", "flac", "ogg"];
+
+fn audio_asset(name: String, kind: AssetKind, path: PathBuf, duration_sec: f64) -> MediaAsset {
+    MediaAsset {
+        id: Uuid::new_v4(),
+        name,
+        kind,
+        path,
+        duration_sec,
+        width: 0,
+        height: 0,
+        fps: 0.0,
+        cursor_track_path: None,
+    }
+}
+
+/// Keeps playback near 120 frames per second; without vsync nothing else limits it.
+fn request_next_frame(ctx: &egui::Context) {
+    // egui subtracts the time it expects a frame to take from the delay.
+    let predicted = ctx.input(|i| i.predicted_dt);
+    ctx.request_repaint_after(Duration::from_secs_f32(predicted + 1.0 / 120.0));
+}
+
+/// "1 file", "2 files"
+pub fn count(n: usize, noun: &str) -> String {
+    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn set_texture(
+    ctx: &egui::Context,
+    slot: &mut Option<TextureHandle>,
+    name: &str,
+    image: ColorImage,
+) {
+    match slot {
+        Some(tex) => tex.set(image, TextureOptions::LINEAR),
+        None => *slot = Some(ctx.load_texture(name, image, TextureOptions::LINEAR)),
+    }
+}
+
 impl eframe::App for RushCutApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.update_playback_and_previews(ctx);
+        self.ui(ctx);
+    }
 
-        // Global editor keyboard shortcuts (when not typing in a text box)
-        if self.tab == StudioTab::Edit && !ctx.wants_keyboard_input() {
-            if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
-                self.toggle_playback();
-            }
-            if ctx.input(|i| i.key_pressed(egui::Key::S)) {
-                if self.project.timeline.split_at(self.playhead_sec, true) {
-                    self.preview_dirty = true;
-                }
-            }
-            if ctx.input(|i| i.key_pressed(egui::Key::Z)) {
-                self.add_zoom_at_playhead();
-            }
-            if ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
-                match self.selected {
-                    SelectedItem::VideoClip(id) => {
-                        self.project.timeline.delete_video_clip(id, true);
-                        self.selected = SelectedItem::None;
-                        self.preview_dirty = true;
-                    }
-                    SelectedItem::AudioClip(id) => {
-                        self.project.timeline.delete_audio_clip(id);
-                        self.selected = SelectedItem::None;
-                    }
-                    SelectedItem::Zoom(id) => {
-                        self.project.timeline.delete_zoom(id);
-                        self.selected = SelectedItem::None;
-                        self.preview_dirty = true;
-                    }
-                    SelectedItem::None => {}
-                }
+    fn on_exit(&mut self) {
+        self.updater.install_on_exit(self.settings.auto_update);
+    }
+}
+
+impl RushCutApp {
+    pub fn ui(&mut self, ctx: &egui::Context) {
+        self.handle_window(ctx);
+        self.update_playback_and_previews(ctx);
+        let bar = self.window.mode == WindowMode::Bar;
+        self.update_hotkey(ctx);
+        if let Some(version) = self.updater.poll(ctx, self.settings.auto_update && !bar) {
+            self.set_status(
+                format!("RushCut {version} is ready to install. See Options."),
+                theme::ACCENT_EMERALD,
+            );
+        }
+        if self.dialog.is_none() {
+            self.handle_shortcuts(ctx);
+            if !bar {
+                self.handle_dropped_files(ctx);
             }
         }
 
-        // Top Navigation Bar
+        if bar {
+            recorder_ui::show_bar(ctx, self);
+        } else if self.is_open() {
+            self.top_bar(ctx);
+            self.status_bar(ctx);
+            match self.tab {
+                StudioTab::Record => recorder_ui::show(ctx, self),
+                StudioTab::Edit => editor_ui::show(ctx, self),
+                StudioTab::Export => export_ui::show(ctx, self),
+            }
+        } else {
+            if self.status_banner.is_some() {
+                self.status_bar(ctx);
+            }
+            home_ui::show(ctx, self);
+        }
+        if !bar {
+            home_ui::show_dialog(ctx, self);
+        }
+
+        self.track_changes(ctx);
+        if self.allow_close {
+            self.close_window(ctx);
+        } else {
+            self.sync_window(ctx);
+        }
+    }
+
+    fn handle_window(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            self.request_action(ProjectAction::Quit);
+            if !self.allow_close {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+        }
+
+        let title = if self.is_open() {
+            format!("{} - RushCut", self.project.name)
+        } else {
+            "RushCut".into()
+        };
+        if title != self.window_title {
+            if self.window_title.is_empty() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.window_title = title;
+        }
+
+        if let Some(expires) = self.status_banner.as_ref().and_then(|b| b.expires) {
+            match expires.checked_duration_since(Instant::now()) {
+                Some(left) => ctx.request_repaint_after(left),
+                None => self.status_banner = None,
+            }
+        }
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let paths: Vec<PathBuf> = ctx.input(|i| {
+            let files = &i.raw.dropped_files;
+            files.iter().filter_map(|f| f.path.clone()).collect()
+        });
+        let Some(first) = paths.first() else { return };
+        if first.extension().is_some_and(|e| e == rushcut_core::PROJECT_EXT) {
+            self.request_action(ProjectAction::Open(first.clone()));
+        } else if self.is_open() {
+            self.import_files(&paths, AudioTrackKind::Voiceover);
+            self.tab = StudioTab::Edit;
+            self.preview_dirty = true;
+        } else {
+            self.set_status("Create or open a project first", theme::ACCENT_AMBER);
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let bar = self.window.mode == WindowMode::Bar;
+        let (open, editing) = (self.is_open(), self.tab == StudioTab::Edit);
+        let pressed = self.settings.shortcuts.take_pressed(ctx, |action| match action {
+            Action::ToggleRecording => true,
+            _ if bar => false,
+            Action::NewProject | Action::OpenProject | Action::Options => true,
+            _ if action.is_editing() => open && editing,
+            _ => open,
+        });
+        for action in pressed {
+            self.run_action(action);
+        }
+    }
+
+    fn run_action(&mut self, action: Action) {
+        match action {
+            Action::ToggleRecording => self.toggle_recording(),
+            Action::NewProject => self.show_new_project(),
+            Action::OpenProject => self.open_project_dialog(),
+            Action::Options => self.dialog = Some(Dialog::Options(OptionsForm::default())),
+            Action::Save => {
+                if self.save_project() {
+                    self.set_status("Project saved", theme::ACCENT_EMERALD);
+                }
+            }
+            Action::SaveAs => self.save_as_dialog(),
+            Action::PlayPause => self.toggle_playback(),
+            Action::Split => self.split_at_playhead(),
+            Action::Delete => self.delete_selected(),
+            Action::AddZoom => self.add_zoom_at_playhead(),
+            Action::AutoZoom => self.auto_generate_zooms(),
+            Action::Voiceover => self.toggle_live_voiceover(),
+            Action::Undo => self.undo(),
+            Action::Redo => self.redo(),
+            Action::StepBack => self.seek(self.playhead_sec - 1.0 / 30.0),
+            Action::StepForward => self.seek(self.playhead_sec + 1.0 / 30.0),
+            Action::GoToStart => self.seek(0.0),
+            Action::GoToEnd => self.seek(f64::MAX),
+        }
+    }
+
+    /// Starts or stops from anywhere; from the home screen it records into a new project.
+    pub fn toggle_recording(&mut self) {
+        if self.active_session.is_some() {
+            self.stop_recording();
+        } else if self.recording_requested.take().is_none() && self.dialog.is_none() {
+            if self.voiceover_recorder.is_some() {
+                self.toggle_live_voiceover();
+            }
+            if !self.is_open() {
+                self.quick_recording();
+            }
+            if self.is_open() {
+                self.tab = StudioTab::Record;
+                self.start_recording();
+            }
+        }
+    }
+
+    /// Keeps the system-wide recording shortcut in step with the options, and obeys it.
+    fn update_hotkey(&mut self, ctx: &egui::Context) {
+        if !self.hotkey_enabled {
+            return;
+        }
+        // Released while a new one is typed, so that the current one can be typed too.
+        let listening =
+            matches!(&self.dialog, Some(Dialog::Options(form)) if form.listening.is_some());
+        let wanted = self
+            .settings
+            .shortcuts
+            .get(Action::ToggleRecording)
+            .filter(|_| !listening);
+        if wanted != self.hotkey_wanted {
+            self.hotkey_wanted = wanted;
+            self.hotkey = None;
+            self.hotkey_error = None;
+            if let Some((shortcut, combo)) = wanted.and_then(|s| Some((s, s.hotkey()?))) {
+                let (tx, ctx) = (self.hotkey_tx.clone(), ctx.clone());
+                let registered = GlobalHotkey::register(combo, move || {
+                    let _ = tx.try_send(());
+                    ctx.request_repaint();
+                });
+                match registered {
+                    Ok(hotkey) => self.hotkey = Some(hotkey),
+                    Err(e) => {
+                        self.hotkey_error = Some(format!(
+                            "{shortcut} only works inside RushCut: {e}."
+                        ));
+                    }
+                }
+            }
+        }
+        if self.hotkey_rx.try_recv().is_ok() {
+            self.toggle_recording();
+        }
+    }
+
+    fn top_bar(&mut self, ctx: &egui::Context) {
+        // The narrow recording panel has the tabs on their own row.
+        let narrow = self.tab == StudioTab::Record;
         egui::TopBottomPanel::top("top_studio_bar")
-            .exact_height(50.0)
+            .exact_height(if narrow { 88.0 } else { 50.0 })
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG_PANEL)
-                    .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
                     .inner_margin(egui::Margin::symmetric(14, 6)),
             )
             .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.label(
-                        RichText::new("◆ RUSHCUT")
-                            .strong()
-                            .size(16.0)
-                            .color(theme::ACCENT_INDIGO),
-                    );
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(4.0);
-
-                    for (tab_val, label) in [
-                        (StudioTab::Record, "● Record"),
-                        (StudioTab::Edit, "✂ Edit Studio"),
-                        (StudioTab::Export, "▶ Export & YouTube"),
-                    ] {
-                        let active = self.tab == tab_val;
-                        let btn = egui::Button::new(
-                            RichText::new(label)
-                                .strong()
-                                .color(if active { Color32::WHITE } else { theme::TEXT_SECONDARY }),
-                        )
-                        .fill(if active { theme::ACCENT_INDIGO } else { Color32::TRANSPARENT })
-                        .stroke(egui::Stroke::new(
-                            1.0_f32,
-                            if active { theme::ACCENT_INDIGO } else { Color32::TRANSPARENT },
-                        ))
-                        .corner_radius(egui::CornerRadius::same(7));
-                        if ui.add(btn).clicked() {
-                            self.tab = tab_val;
-                            if tab_val == StudioTab::Edit {
-                                self.preview_dirty = true;
-                            }
+                let full = ui.max_rect();
+                let (title_row, tabs_row) = if narrow {
+                    full.split_top_bottom_at_y(full.top() + 38.0)
+                } else {
+                    (full, full)
+                };
+                let title_row = egui::UiBuilder::new()
+                    .max_rect(title_row)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center));
+                ui.scope_builder(title_row, |ui| {
+                    self.project_menu(ui);
+                    if self.tab == StudioTab::Edit {
+                        let can_undo = self.history.can_undo();
+                        let can_redo = self.history.can_redo();
+                        if ui
+                            .add_enabled(can_undo, egui::Button::new(RichText::new("↶").size(20.0)).frame(false))
+                            .on_hover_text(self.settings.shortcuts.hint("Undo", Action::Undo))
+                            .clicked()
+                        {
+                            self.undo();
+                        }
+                        if ui
+                            .add_enabled(can_redo, egui::Button::new(RichText::new("↷").size(20.0)).frame(false))
+                            .on_hover_text(self.settings.shortcuts.hint("Redo", Action::Redo))
+                            .clicked()
+                        {
+                            self.redo();
                         }
                     }
 
-                    ui.add_space(6.0);
-                    ui.separator();
-                    if ui.button("Open").clicked() {
-                        self.open_project_dialog();
-                    }
-                    if ui.button("Save").clicked() {
-                        self.save_project_dialog();
-                    }
-
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        egui::Frame::new()
-                            .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 24))
-                            .stroke(egui::Stroke::new(
-                                1.0_f32,
-                                Color32::from_rgba_unmultiplied(16, 185, 129, 80),
-                            ))
-                            .corner_radius(egui::CornerRadius::same(12))
-                            .inner_margin(egui::Margin::symmetric(10, 3))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new("● 100% Pure Rust")
-                                        .size(11.5)
-                                        .color(theme::ACCENT_EMERALD),
-                                );
-                            });
+                        let (text, color) = if self.is_dirty() {
+                            ("Unsaved changes", theme::ACCENT_AMBER)
+                        } else {
+                            ("Saved", theme::TEXT_MUTED)
+                        };
+                        ui.label(RichText::new(text).size(12.0).color(color));
+                    });
+                });
 
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "{} rushes  •  {:.1}s",
-                                self.project.timeline.video_clips.len(),
-                                self.project.timeline.total_duration_sec()
-                            ))
-                            .size(12.0)
-                            .color(theme::TEXT_MUTED),
-                        );
+                // Tabs are centered on the window, whatever the project name length.
+                let tabs_w = if narrow { full.width() } else { 276.0 };
+                let rect = egui::Rect::from_center_size(tabs_row.center(), egui::vec2(tabs_w, 34.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                    ui.columns(3, |cols| {
+                        for (col, (tab, label)) in cols.iter_mut().zip([
+                            (StudioTab::Record, "Record"),
+                            (StudioTab::Edit, "Edit"),
+                            (StudioTab::Export, "Export"),
+                        ]) {
+                            if theme::tab_button(col, label, self.tab == tab).clicked() {
+                                self.tab = tab;
+                                self.preview_dirty = true;
+                            }
+                        }
                     });
                 });
             });
+    }
 
-        // Optional status banner
-        if let Some((msg, color)) = self.status_banner.clone() {
-            egui::TopBottomPanel::bottom("status_bar")
-                .exact_height(28.0)
-                .show(ctx, |ui| {
-                    ui.horizontal_centered(|ui| {
-                        ui.label(RichText::new(msg).color(color).size(12.5));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("✕").clicked() {
-                                self.status_banner = None;
+    fn project_menu(&mut self, ui: &mut egui::Ui) {
+        let mut name: String = self.project.name.chars().take(28).collect();
+        if name.len() < self.project.name.len() {
+            name.push('…');
+        }
+        let title = RichText::new(format!("{name}  ⏷"))
+            .family(theme::semibold())
+            .size(14.0);
+        ui.menu_button(title, |ui| {
+            ui.set_min_width(240.0);
+            ui.label(RichText::new("Project name").size(12.0).color(theme::TEXT_MUTED));
+            ui.text_edit_singleline(&mut self.project.name);
+            ui.separator();
+
+            let keys = self.settings.shortcuts.clone();
+            let item = |ui: &mut egui::Ui, text: &str, action: Option<Action>| {
+                let shortcut = action.map(|a| keys.text(a)).unwrap_or_default();
+                let clicked = ui
+                    .add(egui::Button::new(text).shortcut_text(shortcut).frame(false))
+                    .clicked();
+                if clicked {
+                    ui.close_menu();
+                }
+                clicked
+            };
+            if item(ui, "New project…", Some(Action::NewProject)) {
+                self.show_new_project();
+            }
+            if item(ui, "Open project…", Some(Action::OpenProject)) {
+                self.open_project_dialog();
+            }
+            if item(ui, "Save", Some(Action::Save)) && self.save_project() {
+                self.set_status("Project saved", theme::ACCENT_EMERALD);
+            }
+            if item(ui, "Save as…", Some(Action::SaveAs)) {
+                self.save_as_dialog();
+            }
+            if item(ui, "Show in folder", None) {
+                if let Some(dir) = self.project_folder() {
+                    open_folder(&dir);
+                }
+            }
+            if ui
+                .checkbox(&mut self.settings.autosave, "Save automatically")
+                .changed()
+            {
+                self.settings.save();
+            }
+            ui.separator();
+            if item(ui, "Options…", Some(Action::Options)) {
+                self.run_action(Action::Options);
+            }
+            if item(ui, "Close project", None) {
+                self.request_action(ProjectAction::CloseProject);
+            }
+        });
+    }
+
+    fn status_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("status_bar")
+            .exact_height(28.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG_PANEL)
+                    .inner_margin(egui::Margin::symmetric(14, 0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // The narrow recording panel already links to the folder.
+                        let path = self.project_path.as_ref();
+                        if let Some(path) = path.filter(|_| self.tab != StudioTab::Record) {
+                            let dir = project_dir(path);
+                            let text = RichText::new(dir.display().to_string())
+                                .size(12.0)
+                                .color(theme::TEXT_MUTED);
+                            if ui
+                                .add(egui::Button::new(text).frame(false))
+                                .on_hover_text("Open the project folder")
+                                .clicked()
+                            {
+                                open_folder(&dir);
                             }
+                        }
+                        let mut dismissed = false;
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let Some(banner) = &self.status_banner else {
+                                return;
+                            };
+                            if banner.expires.is_none() {
+                                dismissed = ui
+                                    .add(egui::Button::new("✕").frame(false))
+                                    .on_hover_text("Dismiss")
+                                    .clicked();
+                            }
+                            let text = RichText::new(&banner.text).size(12.5).color(banner.color);
+                            ui.add(egui::Label::new(text).truncate())
+                                .on_hover_text(&banner.text);
                         });
+                        if dismissed {
+                            self.status_banner = None;
+                        }
                     });
                 });
-        }
-
-        match self.tab {
-            StudioTab::Record => recorder_ui::show(ctx, self),
-            StudioTab::Edit => editor_ui::show(ctx, self),
-            StudioTab::Export => export_ui::show(ctx, self),
-        }
+            });
     }
 }

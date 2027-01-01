@@ -31,6 +31,7 @@ mod tests {
                 audio_sample_rate: Some(48_000),
                 audio_bitrate_bps: 128_000,
                 title: Some("Roundtrip Test".into()),
+                realtime: false,
             },
         )
         .expect("create writer");

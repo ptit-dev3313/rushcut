@@ -1,11 +1,18 @@
 use crate::canvas::CanvasStyle;
 use crate::preset::{ExportPreset, HardwareEncoder};
-use crate::timeline::Timeline;
-use anyhow::Result;
+use crate::timeline::{AudioClip, Timeline, VideoClip};
+use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
+
+/// Extension of RushCut project files (JSON inside).
+pub const PROJECT_EXT: &str = "rushcut";
+/// Recordings and voiceovers, inside the project folder.
+pub const MEDIA_DIR: &str = "Media";
+/// Default destination of rendered videos, inside the project folder.
+pub const EXPORTS_DIR: &str = "Exports";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum AssetKind {
@@ -16,7 +23,7 @@ pub enum AssetKind {
     MusicAudio,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MediaAsset {
     pub id: Uuid,
     pub name: String,
@@ -29,7 +36,7 @@ pub struct MediaAsset {
     pub cursor_track_path: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     pub id: Uuid,
     pub name: String,
@@ -65,23 +72,194 @@ impl Project {
         self.assets.iter().find(|a| a.id == id)
     }
 
+    /// Longest a video clip can be on the timeline before running past its source.
+    pub fn max_video_duration(&self, clip: &VideoClip) -> f64 {
+        self.asset(clip.asset_id).map_or(f64::MAX, |a| {
+            (a.duration_sec - clip.source_in_sec) / clip.speed.max(0.1) as f64
+        })
+    }
+
+    /// Longest an audio clip can be on the timeline before running past its source.
+    pub fn max_audio_duration(&self, clip: &AudioClip) -> f64 {
+        self.asset(clip.asset_id)
+            .map_or(f64::MAX, |a| a.duration_sec - clip.source_in_sec)
+    }
+
     pub fn add_asset(&mut self, asset: MediaAsset) -> Uuid {
         let id = asset.id;
         self.assets.push(asset);
         id
     }
 
-    pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+    /// Creates `<parent>/<name>/` with `Media` and `Exports` folders and an initial
+    /// project file inside. Never touches an existing non-empty folder.
+    pub fn create_on_disk(mut self, parent: &Path) -> Result<(Self, PathBuf)> {
+        self.name = self.name.trim().to_string();
+        let path = Self::planned_path(&self.name, parent)?;
+        let dir = project_dir(&path);
+        std::fs::create_dir_all(dir.join(MEDIA_DIR))
+            .with_context(|| format!("Could not create {}", dir.display()))?;
+        std::fs::create_dir_all(dir.join(EXPORTS_DIR))?;
+        self.save(&path)?;
+        Ok((self, path))
+    }
+
+    /// Validates a name and location, returning the project file that would be created.
+    pub fn planned_path(name: &str, parent: &Path) -> Result<PathBuf> {
+        let folder = safe_file_name(name);
+        if folder.is_empty() {
+            bail!("Enter a project name");
         }
-        let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)?;
+        if !parent.is_absolute() {
+            bail!("Choose a folder to save the project in");
+        }
+        let dir = parent.join(&folder);
+        if dir.is_file() {
+            bail!("A file named \"{folder}\" already exists there");
+        }
+        if std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_some()) {
+            bail!("A folder named \"{folder}\" already exists there");
+        }
+        Ok(dir.join(format!("{folder}.{PROJECT_EXT}")))
+    }
+
+    /// Saves atomically (temp file + rename), so a crash cannot truncate the project.
+    /// Media inside the project folder is stored with relative paths, which keeps the
+    /// project working when its folder is moved.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let dir = project_dir(path);
+        std::fs::create_dir_all(&dir)?;
+
+        let mut on_disk = self.clone();
+        for media in on_disk.media_paths_mut() {
+            if let Ok(rel) = media.strip_prefix(&dir) {
+                *media = PathBuf::from(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        std::fs::write(&tmp, serde_json::to_string_pretty(&on_disk)?)?;
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(())
     }
 
     pub fn load(path: &Path) -> Result<Self> {
         let json = std::fs::read_to_string(path)?;
-        Ok(serde_json::from_str(&json)?)
+        let mut project: Self =
+            serde_json::from_str(&json).context("This is not a valid RushCut project")?;
+        let dir = project_dir(path);
+        for media in project.media_paths_mut() {
+            if media.is_relative() {
+                // Re-collect so separators are native.
+                *media = dir.join(media.components().collect::<PathBuf>());
+            }
+        }
+        Ok(project)
+    }
+
+    fn media_paths_mut(&mut self) -> impl Iterator<Item = &mut PathBuf> {
+        self.assets
+            .iter_mut()
+            .flat_map(|a| std::iter::once(&mut a.path).chain(a.cursor_track_path.as_mut()))
+    }
+}
+
+/// Folder holding a project file.
+pub fn project_dir(project_file: &Path) -> PathBuf {
+    project_file
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default()
+}
+
+/// Turns a display name into a valid Windows file name. Empty if nothing usable remains.
+pub fn safe_file_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '-',
+            c if c.is_control() => '-',
+            c => c,
+        })
+        .take(100)
+        .collect();
+    let cleaned = cleaned.trim_matches([' ', '.']).to_string();
+    let stem = cleaned.split('.').next().unwrap_or("").trim().to_uppercase();
+    let numbered = (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.len() == 4
+        && stem.ends_with(|c: char| c.is_ascii_digit());
+    if numbered || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        format!("_{cleaned}")
+    } else {
+        cleaned
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asset(path: PathBuf) -> MediaAsset {
+        MediaAsset {
+            id: Uuid::new_v4(),
+            name: "a".into(),
+            kind: AssetKind::VideoRush,
+            path,
+            duration_sec: 1.0,
+            width: 2,
+            height: 2,
+            fps: 30.0,
+            cursor_track_path: None,
+        }
+    }
+
+    #[test]
+    fn project_survives_moving_its_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut project, path) = Project::new("Demo").create_on_disk(tmp.path()).unwrap();
+        assert_eq!(path, tmp.path().join("Demo").join("Demo.rushcut"));
+        assert!(tmp.path().join("Demo").join(MEDIA_DIR).is_dir());
+
+        let outside = tmp.path().join("outside.mp4");
+        let mut inside = asset(project_dir(&path).join(MEDIA_DIR).join("r.mp4"));
+        inside.cursor_track_path = Some(project_dir(&path).join(MEDIA_DIR).join("r.json"));
+        project.add_asset(inside);
+        project.add_asset(asset(outside.clone()));
+        project.save(&path).unwrap();
+        assert_eq!(Project::load(&path).unwrap(), project);
+
+        let moved = tmp.path().join("Moved");
+        std::fs::rename(tmp.path().join("Demo"), &moved).unwrap();
+        let loaded = Project::load(&moved.join("Demo.rushcut")).unwrap();
+        assert_eq!(loaded.assets[0].path, moved.join(MEDIA_DIR).join("r.mp4"));
+        assert_eq!(
+            loaded.assets[0].cursor_track_path,
+            Some(moved.join(MEDIA_DIR).join("r.json"))
+        );
+        assert_eq!(loaded.assets[1].path, outside);
+    }
+
+    #[test]
+    fn create_refuses_existing_folder_and_bad_input() {
+        let tmp = tempfile::tempdir().unwrap();
+        Project::new("Demo").create_on_disk(tmp.path()).unwrap();
+        assert!(Project::new("Demo").create_on_disk(tmp.path()).is_err());
+        assert!(Project::new("  ").create_on_disk(tmp.path()).is_err());
+        assert!(Project::new("x").create_on_disk(Path::new("relative")).is_err());
+    }
+
+    #[test]
+    fn file_names_are_safe_on_windows() {
+        assert_eq!(safe_file_name("a/b: c?"), "a-b- c-");
+        assert_eq!(safe_file_name(" trailing. "), "trailing");
+        assert_eq!(safe_file_name("con"), "_con");
+        assert_eq!(safe_file_name("COM1.x"), "_COM1.x");
+        assert_eq!(safe_file_name("Été 2026"), "Été 2026");
+        assert_eq!(safe_file_name("..."), "");
     }
 }

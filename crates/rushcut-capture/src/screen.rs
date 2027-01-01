@@ -16,7 +16,8 @@ pub struct ScreenCapturer {
     width: u32,
     height: u32,
     prev_left_down: bool,
-    buffer: Vec<u8>,
+    #[cfg(windows)]
+    surface: Option<Surface>,
 }
 
 impl ScreenCapturer {
@@ -25,13 +26,13 @@ impl ScreenCapturer {
         // Ensure even dimensions for H.264 yuv420p encoding
         let width = (raw_w & !1).max(2);
         let height = (raw_h & !1).max(2);
-        let buffer = vec![0u8; (width * height * 4) as usize];
         Ok(Self {
             target,
             width,
             height,
             prev_left_down: false,
-            buffer,
+            #[cfg(windows)]
+            surface: None,
         })
     }
 
@@ -39,89 +40,50 @@ impl ScreenCapturer {
         (self.width, self.height)
     }
 
-    /// Captures the next BGRA frame into an internal reusable buffer and returns a slice.
+    /// Captures the next BGRA frame into `out`, which must hold `width * height * 4` bytes.
     #[cfg(windows)]
-    pub fn capture_frame(&mut self) -> Result<&[u8]> {
+    pub fn capture_frame(&mut self, out: &mut [u8]) -> Result<()> {
         use windows::Win32::Foundation::{HWND, RECT};
-        use windows::Win32::Graphics::Gdi::{
-            BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
-            GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-            DIB_RGB_COLORS, SRCCOPY,
-        };
+        use windows::Win32::Graphics::Gdi::{BitBlt, GdiFlush, SRCCOPY};
         use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
         use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
-        let w = self.width as i32;
-        let h = self.height as i32;
+        let (w, h) = (self.width as i32, self.height as i32);
+        if self.surface.is_none() {
+            self.surface = Some(Surface::new(w, h)?);
+        }
+        let surface = self.surface.as_ref().expect("created above");
 
         unsafe {
-            let screen_dc = GetDC(HWND::default());
-            if screen_dc.is_invalid() {
-                return Err(anyhow!("Failed to acquire screen HDC"));
-            }
-
-            let mem_dc = CreateCompatibleDC(screen_dc);
-            let hbm = CreateCompatibleBitmap(screen_dc, w, h);
-            let old_obj = SelectObject(mem_dc, hbm);
-
+            let blit = |x: i32, y: i32| {
+                BitBlt(surface.mem_dc, 0, 0, w, h, surface.screen_dc, x, y, SRCCOPY)
+            };
             match &self.target {
-                CaptureTarget::Monitor(m) => {
-                    let _ = BitBlt(mem_dc, 0, 0, w, h, screen_dc, m.x, m.y, SRCCOPY);
-                }
+                CaptureTarget::Monitor(m) => blit(m.x, m.y)?,
                 CaptureTarget::Window(win) => {
                     let hwnd = HWND(win.hwnd as *mut core::ffi::c_void);
-                    // PW_RENDERFULLCONTENT (0x2) captures DirectComposition/GPU-accelerated windows!
-                    let ok = PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(2)).as_bool();
-                    if !ok {
+                    // PW_RENDERFULLCONTENT (0x2) captures GPU-accelerated windows.
+                    if !PrintWindow(hwnd, surface.mem_dc, PRINT_WINDOW_FLAGS(2)).as_bool() {
                         let mut rect = RECT::default();
-                        if GetWindowRect(hwnd, &mut rect).is_ok() {
-                            let _ = BitBlt(
-                                mem_dc, 0, 0, w, h, screen_dc, rect.left, rect.top, SRCCOPY,
-                            );
-                        }
+                        GetWindowRect(hwnd, &mut rect)?;
+                        blit(rect.left, rect.top)?;
                     }
                 }
             }
-
-            let mut bmi = BITMAPINFO::default();
-            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            bmi.bmiHeader.biWidth = w;
-            // Negative height requests top-down DIB so no vertical flip is needed!
-            bmi.bmiHeader.biHeight = -h;
-            bmi.bmiHeader.biPlanes = 1;
-            bmi.bmiHeader.biBitCount = 32;
-            bmi.bmiHeader.biCompression = BI_RGB.0;
-
-            let lines = GetDIBits(
-                mem_dc,
-                hbm,
-                0,
-                self.height,
-                Some(self.buffer.as_mut_ptr() as *mut core::ffi::c_void),
-                &mut bmi,
-                DIB_RGB_COLORS,
-            );
-
-            SelectObject(mem_dc, old_obj);
-            let _ = DeleteObject(hbm);
-            let _ = DeleteDC(mem_dc);
-            let _ = ReleaseDC(HWND::default(), screen_dc);
-
-            if lines == 0 {
-                return Err(anyhow!("GetDIBits failed to copy frame"));
-            }
+            // GDI batches calls; finish them before reading the pixels.
+            let _ = GdiFlush();
+            out.copy_from_slice(surface.pixels());
         }
 
-        // Force alpha channel to 255 for clean compositing
-        for chunk in self.buffer.chunks_exact_mut(4) {
-            chunk[3] = 255;
+        // GDI leaves alpha undefined.
+        for px in out.chunks_exact_mut(4) {
+            px[3] = 255;
         }
-
-        Ok(&self.buffer)
+        Ok(())
     }
 
     #[cfg(not(windows))]
-    pub fn capture_frame(&mut self) -> Result<&[u8]> {
+    pub fn capture_frame(&mut self, _out: &mut [u8]) -> Result<()> {
         Err(anyhow!("Screen capture is only supported on Windows"))
     }
 
@@ -184,6 +146,84 @@ impl ScreenCapturer {
             left_down: false,
             right_down: false,
             clicked: false,
+        }
+    }
+}
+
+/// Bitmap the screen is copied into, kept for the whole recording. Its memory is directly
+/// readable, which saves a second copy through `GetDIBits`.
+#[cfg(windows)]
+struct Surface {
+    screen_dc: windows::Win32::Graphics::Gdi::HDC,
+    mem_dc: windows::Win32::Graphics::Gdi::HDC,
+    bitmap: windows::Win32::Graphics::Gdi::HBITMAP,
+    previous: windows::Win32::Graphics::Gdi::HGDIOBJ,
+    bits: *const u8,
+    len: usize,
+}
+
+#[cfg(windows)]
+impl Surface {
+    fn new(w: i32, h: i32) -> Result<Self> {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleDC, CreateDIBSection, DeleteDC, GetDC, ReleaseDC, SelectObject,
+            BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        };
+        unsafe {
+            let screen_dc = GetDC(HWND::default());
+            if screen_dc.is_invalid() {
+                return Err(anyhow!("Could not access the screen"));
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h, // top-down rows
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            match CreateDIBSection(mem_dc, &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(bitmap) if !bits.is_null() => Ok(Self {
+                    screen_dc,
+                    mem_dc,
+                    bitmap,
+                    previous: SelectObject(mem_dc, bitmap),
+                    bits: bits as *const u8,
+                    len: w as usize * h as usize * 4,
+                }),
+                _ => {
+                    let _ = DeleteDC(mem_dc);
+                    ReleaseDC(HWND::default(), screen_dc);
+                    Err(anyhow!("Could not create the capture bitmap"))
+                }
+            }
+        }
+    }
+
+    fn pixels(&self) -> &[u8] {
+        // SAFETY: the DIB section owns `len` bytes at `bits` until `bitmap` is deleted in
+        // `drop`, and GDI only writes to it during capture calls on this same thread.
+        unsafe { std::slice::from_raw_parts(self.bits, self.len) }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Surface {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Gdi::{DeleteDC, DeleteObject, ReleaseDC, SelectObject};
+        unsafe {
+            SelectObject(self.mem_dc, self.previous);
+            let _ = DeleteObject(self.bitmap);
+            let _ = DeleteDC(self.mem_dc);
+            ReleaseDC(HWND::default(), self.screen_dc);
         }
     }
 }

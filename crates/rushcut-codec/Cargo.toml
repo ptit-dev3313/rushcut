@@ -2,6 +2,8 @@
 name = "rushcut-codec"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+publish = false
 
 [dependencies]
 anyhow.workspace = true
@@ -12,3 +14,7 @@ mp4 = "0.14.0"
 fdk-aac-rs = { version = "0.1.0", default-features = false, features = ["encoder"] }
 symphonia = { version = "0.5", features = ["all"] }
 hound.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"

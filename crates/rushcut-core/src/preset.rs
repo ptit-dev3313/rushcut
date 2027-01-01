@@ -49,11 +49,11 @@ impl ExportPreset {
 
     pub fn label(self) -> &'static str {
         match self {
-            ExportPreset::YouTube1080p60 => "YouTube 1080p 60fps (12 Mbps)",
-            ExportPreset::YouTube1440p60 => "YouTube 1440p 60fps (24 Mbps)",
-            ExportPreset::YouTube4K60 => "YouTube 4K UHD 60fps (45 Mbps)",
-            ExportPreset::YouTubeShorts1080x1920 => "YouTube Shorts 1080x1920 60fps",
-            ExportPreset::FastDraft720p30 => "Fast Preview Draft 720p 30fps",
+            ExportPreset::YouTube1080p60 => "1080p, 60 fps",
+            ExportPreset::YouTube1440p60 => "1440p, 60 fps",
+            ExportPreset::YouTube4K60 => "4K, 60 fps",
+            ExportPreset::YouTubeShorts1080x1920 => "Vertical for Shorts, 1080×1920, 60 fps",
+            ExportPreset::FastDraft720p30 => "Quick draft, 720p, 30 fps",
         }
     }
 

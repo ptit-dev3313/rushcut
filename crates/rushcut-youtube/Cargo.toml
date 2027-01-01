@@ -2,6 +2,8 @@
 name = "rushcut-youtube"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+publish = false
 
 [dependencies]
 rushcut-core = { path = "../rushcut-core" }

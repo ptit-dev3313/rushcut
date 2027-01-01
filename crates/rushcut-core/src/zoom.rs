@@ -34,7 +34,7 @@ impl ZoomEasing {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ZoomSegment {
     pub id: Uuid,
     pub start_sec: f64,

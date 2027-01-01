@@ -5,7 +5,7 @@ use crossbeam_channel::Sender;
 use rushcut_codec::{Mp4EncoderConfig, Mp4VideoStream, Mp4VideoWriter};
 use rushcut_core::{evaluate_zoom, CursorTrack, Project};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -31,11 +31,43 @@ pub struct ExportProgress {
 /// Decodes rushes (`mp4` + `openh264`), composites Cap-style smooth zooms & canvas (`rayon`),
 /// mixes multi-track audio (`hound` + `symphonia`), encodes H.264 + AAC-LC (`openh264` + `fdk-aac-rs`),
 /// and muxes a fast-start YouTube-ready MP4 (`muxide`). Zero external FFmpeg required!
+///
+/// Renders to a `.part` file first, so a cancelled or failed export never leaves a broken
+/// video behind or destroys the previous one.
 pub fn export_project(
     job: ExportJob,
     progress_tx: Sender<ExportProgress>,
     cancel_flag: Arc<AtomicBool>,
 ) -> Result<PathBuf> {
+    let mut part = job.output_path.clone().into_os_string();
+    part.push(".part");
+    let part = PathBuf::from(part);
+
+    let result = render_to(&job, &part, &progress_tx, &cancel_flag)
+        .and_then(|()| Ok(std::fs::rename(&part, &job.output_path)?));
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&part);
+        return Err(e);
+    }
+
+    let _ = progress_tx.send(ExportProgress {
+        stage: "Export complete".into(),
+        progress: 1.0,
+        current_frame: 0,
+        total_frames: 0,
+        done: true,
+        error: None,
+        output_path: Some(job.output_path.clone()),
+    });
+    Ok(job.output_path)
+}
+
+fn render_to(
+    job: &ExportJob,
+    part: &Path,
+    progress_tx: &Sender<ExportProgress>,
+    cancel_flag: &AtomicBool,
+) -> Result<()> {
     let project = &job.project;
     let total_dur = project.timeline.total_duration_sec();
     if total_dur <= 0.05 {
@@ -47,7 +79,7 @@ pub fn export_project(
     let total_frames = (total_dur * fps as f64).ceil() as u64;
 
     let _ = progress_tx.send(ExportProgress {
-        stage: "Mixing audio tracks (System + Mic + Voiceover)...".into(),
+        stage: "Mixing audio...".into(),
         progress: 0.02,
         current_frame: 0,
         total_frames,
@@ -72,7 +104,7 @@ pub fn export_project(
 
     // 3. Create 100% Rust MP4 writer (H.264 + AAC-LC + Fast-Start)
     let mut writer = Mp4VideoWriter::create(
-        &job.output_path,
+        part,
         Mp4EncoderConfig {
             width: out_w,
             height: out_h,
@@ -81,6 +113,7 @@ pub fn export_project(
             audio_sample_rate: has_audio.then_some(MASTER_SAMPLE_RATE),
             audio_bitrate_bps: project.export_preset.audio_bitrate_kbps() * 1000,
             title: Some(project.name.clone()),
+            realtime: false,
         },
     )?;
 
@@ -139,7 +172,7 @@ pub fn export_project(
             let pct = 0.05 + 0.85 * (frame_idx as f32 / total_frames.max(1) as f32);
             let _ = progress_tx.send(ExportProgress {
                 stage: format!(
-                    "Rendering frame {}/{} (Pure Rust OpenH264)",
+                    "Rendering frame {} of {}",
                     frame_idx + 1,
                     total_frames
                 ),
@@ -156,7 +189,7 @@ pub fn export_project(
     // 5. Encode & mux AAC-LC audio track into the MP4
     if has_audio {
         let _ = progress_tx.send(ExportProgress {
-            stage: "Encoding AAC-LC audio & finalizing Fast-Start MP4...".into(),
+            stage: "Encoding audio and finishing the file...".into(),
             progress: 0.92,
             current_frame: total_frames,
             total_frames,
@@ -168,16 +201,5 @@ pub fn export_project(
     }
 
     writer.finish()?;
-
-    let _ = progress_tx.send(ExportProgress {
-        stage: "Export complete! Ready for YouTube (100% Pure Rust).".into(),
-        progress: 1.0,
-        current_frame: total_frames,
-        total_frames,
-        done: true,
-        error: None,
-        output_path: Some(job.output_path.clone()),
-    });
-
-    Ok(job.output_path)
+    Ok(())
 }

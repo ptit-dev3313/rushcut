@@ -18,6 +18,30 @@ impl RgbaFrame {
     }
 }
 
+fn canvas_scale(out_w: u32, out_h: u32) -> f32 {
+    (out_w as f32 / 1920.0).min(out_h as f32 / 1080.0).max(0.25)
+}
+
+/// Where the video lands inside the canvas, as `(x, y, w, h)` in output pixels.
+pub fn video_rect(
+    out_w: u32,
+    out_h: u32,
+    src_w: u32,
+    src_h: u32,
+    style: &CanvasStyle,
+) -> (f32, f32, f32, f32) {
+    let pad = (style.padding_px as f32 * canvas_scale(out_w, out_h)).round();
+    let avail_w = (out_w as f32 - pad * 2.0).max(16.0);
+    let avail_h = (out_h as f32 - pad * 2.0).max(16.0);
+    let src_aspect = src_w.max(1) as f32 / src_h.max(1) as f32;
+    let (w, h) = if src_aspect > avail_w / avail_h {
+        (avail_w, avail_w / src_aspect)
+    } else {
+        (avail_h * src_aspect, avail_h)
+    };
+    ((out_w as f32 - w) * 0.5, (out_h as f32 - h) * 0.5, w, h)
+}
+
 /// High-speed Rayon-parallelized Cap-style compositor.
 /// Renders background, rounded framed video with smooth zoom/pan, drop shadow,
 /// and optional cursor spotlight + click ripple!
@@ -31,23 +55,11 @@ pub fn compose_frame(
 ) -> RgbaFrame {
     let mut out = vec![0u8; (out_w * out_h * 4) as usize];
 
-    let scale_factor = (out_w as f32 / 1920.0).min(out_h as f32 / 1080.0).max(0.25);
+    let scale_factor = canvas_scale(out_w, out_h);
     let pad = (style.padding_px as f32 * scale_factor).round();
     let radius = (style.corner_radius_px as f32 * scale_factor).max(0.0);
-
-    // Compute inner video destination rect preserving source aspect ratio
-    let avail_w = (out_w as f32 - pad * 2.0).max(16.0);
-    let avail_h = (out_h as f32 - pad * 2.0).max(16.0);
-    let src_aspect = src.width.max(1) as f32 / src.height.max(1) as f32;
-    let avail_aspect = avail_w / avail_h;
-
-    let (dst_w, dst_h) = if src_aspect > avail_aspect {
-        (avail_w, avail_w / src_aspect)
-    } else {
-        (avail_h * src_aspect, avail_h)
-    };
-    let dst_x0 = (out_w as f32 - dst_w) * 0.5;
-    let dst_y0 = (out_h as f32 - dst_h) * 0.5;
+    let (dst_x0, dst_y0, dst_w, dst_h) =
+        video_rect(out_w, out_h, src.width, src.height, style);
     let dst_x1 = dst_x0 + dst_w;
     let dst_y1 = dst_y0 + dst_h;
 

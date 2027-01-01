@@ -2,6 +2,9 @@
 name = "rushcut-app"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
 
 [dependencies]
 rushcut-core = { path = "../rushcut-core" }
@@ -20,5 +23,23 @@ directories.workspace = true
 cpal.workspace = true
 hound.workspace = true
 rfd = "0.15"
-eframe = { version = "0.31", default-features = false, features = ["wgpu", "default_fonts", "persistence"] }
+eframe = { version = "0.31", default-features = false, features = ["wgpu", "default_fonts", "persistence", "accesskit"] }
 egui = "0.31"
+# Installer and updates. Keep in step with `vpk` in dotnet-tools.json.
+velopack = "=1.2.161"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+rushcut-codec = { path = "../rushcut-codec" }
+egui_kittest = { version = "0.31", features = ["wgpu", "snapshot"] }
+tempfile = "3.27.0"
+winit = { version = "0.30", default-features = false }
+
+[build-dependencies]
+winresource = "0.1"
