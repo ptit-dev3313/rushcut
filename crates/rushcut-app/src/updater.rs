@@ -67,7 +67,7 @@ impl Updater {
                 None => UpdateState::Unavailable,
             },
             manager,
-            instance: Instance::register(),
+            instance: Instance::register("RushCut.Running"),
             ..Self::disabled()
         }
     }
@@ -160,16 +160,20 @@ fn download_latest(manager: &UpdateManager) -> Result<UpdateState, velopack::Err
 }
 
 /// Marks this process as a running RushCut with a named mutex, which exists as long as any
-/// process holds it.
+/// process holds it. The default one is not marked and sees no others.
 #[derive(Default)]
 struct Instance {
+    name: Option<&'static str>,
     #[cfg(windows)]
     held: Option<windows::core::Owned<windows::Win32::Foundation::HANDLE>>,
 }
 
 impl Instance {
-    fn register() -> Self {
-        let mut instance = Self::default();
+    fn register(name: &'static str) -> Self {
+        let mut instance = Self {
+            name: Some(name),
+            ..Self::default()
+        };
         instance.others_running();
         instance
     }
@@ -177,13 +181,14 @@ impl Instance {
     /// Lets go of the mutex and takes it again: if it still existed, another process has it.
     #[cfg(windows)]
     fn others_running(&mut self) -> bool {
-        use windows::core::{w, Owned};
+        use windows::core::{Owned, HSTRING};
         use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
         use windows::Win32::System::Threading::CreateMutexW;
 
+        let Some(name) = self.name else { return false };
         self.held = None;
         unsafe {
-            let handle = CreateMutexW(None, false, w!("RushCut.Running"));
+            let handle = CreateMutexW(None, false, &HSTRING::from(name));
             let others = GetLastError() == ERROR_ALREADY_EXISTS;
             self.held = handle.ok().map(|h| Owned::new(h));
             others
@@ -202,9 +207,10 @@ mod tests {
 
     #[test]
     fn notices_other_running_copies() {
-        let mut first = Instance::register();
+        let name = "RushCut.Test.Running";
+        let mut first = Instance::register(name);
         assert!(!first.others_running());
-        let second = Instance::register();
+        let second = Instance::register(name);
         assert!(first.others_running());
         drop(second);
         assert!(!first.others_running());
