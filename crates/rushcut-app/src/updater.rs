@@ -56,11 +56,12 @@ impl Updater {
     pub fn start() -> Self {
         let manager = match TEST_FEED {
             Some(dir) => UpdateManager::new(sources::FileSource::new(dir), None, None),
-            None => UpdateManager::new(
-                sources::GithubSource::new(REPOSITORY, None, false),
-                None,
-                None,
-            ),
+            // The files of the latest release, not GitHub's API: that one only answers 60 times
+            // an hour for a whole network.
+            None => {
+                let url = format!("{REPOSITORY}/releases/latest/download");
+                UpdateManager::new(sources::HttpSource::new(url), None, None)
+            }
         };
         let manager = manager
             .inspect_err(|e| tracing::info!("Updates are off, this copy is not installed: {e}"))
