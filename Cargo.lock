@@ -3692,7 +3692,7 @@ dependencies = [
 
 [[package]]
 name = "rushcut-app"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3723,7 +3723,7 @@ dependencies = [
 
 [[package]]
 name = "rushcut-capture"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3742,7 +3742,7 @@ dependencies = [
 
 [[package]]
 name = "rushcut-codec"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "fdk-aac-rs",
@@ -3758,7 +3758,7 @@ dependencies = [
 
 [[package]]
 name = "rushcut-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3771,7 +3771,7 @@ dependencies = [
 
 [[package]]
 name = "rushcut-render"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -3789,7 +3789,7 @@ dependencies = [
 
 [[package]]
 name = "rushcut-youtube"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
